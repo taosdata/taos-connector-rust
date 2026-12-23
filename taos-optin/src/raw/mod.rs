@@ -159,7 +159,7 @@ pub struct ApiEntry {
     taos_query_with_reqid: Option<
         unsafe extern "C" fn(taos: *mut TAOS, sql: *const c_char, req_id: u64) -> *mut TAOS_RES,
     >,
-    taos_free_result: unsafe extern "C" fn(res: *mut TAOS_RES),
+    pub(crate) taos_free_result: unsafe extern "C" fn(res: *mut TAOS_RES),
     taos_result_precision: unsafe extern "C" fn(res: *mut TAOS_RES) -> c_int,
     taos_field_count: unsafe extern "C" fn(res: *mut TAOS_RES) -> c_int,
     taos_affected_rows: unsafe extern "C" fn(res: *mut TAOS_RES) -> c_int,
@@ -247,6 +247,20 @@ pub struct ApiEntry {
             precision: c_int,
             ttl: i32,
             req_id: u64,
+        ) -> *mut TAOS_RES,
+    >,
+
+    taos_schemaless_insert_raw_ttl_with_reqid_tbname_key: Option<
+        unsafe extern "C" fn(
+            taos: *mut TAOS,
+            lines: *const c_char,
+            len: c_int,
+            total_rows: *mut i32,
+            protocol: c_int,
+            precision: c_int,
+            ttl: i32,
+            req_id: i64,
+            table_name_key: *const c_char,
         ) -> *mut TAOS_RES,
     >,
 }
@@ -734,6 +748,7 @@ impl ApiEntry {
                 taos_schemaless_insert_raw_with_reqid,
                 taos_schemaless_insert_raw_ttl,
                 taos_schemaless_insert_raw_ttl_with_reqid,
+                taos_schemaless_insert_raw_ttl_with_reqid_tbname_key,
                 taos_write_raw_block_with_fields,
                 taos_write_raw_block_with_fields_with_reqid,
                 taos_get_raw_block,
@@ -945,6 +960,7 @@ impl ApiEntry {
                 taos_schemaless_insert_raw_with_reqid,
                 taos_schemaless_insert_raw_ttl,
                 taos_schemaless_insert_raw_ttl_with_reqid,
+                taos_schemaless_insert_raw_ttl_with_reqid_tbname_key,
             })
         }
     }
@@ -1465,13 +1481,51 @@ impl RawTaos {
 
     #[inline]
     pub fn put(&self, sml: &SmlData) -> Result<(), RawError> {
+        let table_name_key = sml
+            .table_name_key()
+            .filter(|key| !key.is_empty())
+            .map(|key| {
+                CString::new(key.as_str()).map_err(|_| {
+                    RawError::new(
+                        Code::INVALID_PARA,
+                        "table_name_key contains an interior NUL",
+                    )
+                })
+            })
+            .transpose()?;
+        let insert_with_key = self.c.taos_schemaless_insert_raw_ttl_with_reqid_tbname_key;
+        if insert_with_key.is_none() && table_name_key.is_some() {
+            return Err(RawError::from_string(format!(
+                "loaded libtaos {} does not support table_name_key (missing taos_schemaless_insert_raw_ttl_with_reqid_tbname_key)",
+                self.c.version()
+            )));
+        }
+
         let data = sml.data().join("\n");
         tracing::trace!("sml insert with data: {}", data);
         let length = data.len() as i32;
+        let data = data.into_c_str();
         let mut total_rows: i32 = 0;
         let res;
 
-        if sml.req_id().is_some() && sml.ttl().is_some() {
+        if let Some(insert_with_key) = insert_with_key {
+            let key_ptr = table_name_key
+                .as_deref()
+                .map_or(std::ptr::null(), CStr::as_ptr);
+            res = unsafe {
+                insert_with_key(
+                    self.as_ptr(),
+                    data.as_ptr(),
+                    length,
+                    &mut total_rows,
+                    sml.protocol() as c_int,
+                    sml.precision() as c_int,
+                    sml.ttl().unwrap_or(0),
+                    sml.req_id().unwrap_or(0) as i64,
+                    key_ptr,
+                )
+            };
+        } else if sml.req_id().is_some() && sml.ttl().is_some() {
             tracing::trace!(
                 "sml insert with req_id: {} and ttl {}",
                 sml.req_id().unwrap(),
@@ -1480,10 +1534,10 @@ impl RawTaos {
             if let Some(taos_schemaless_insert_raw_ttl_with_reqid) =
                 self.c.taos_schemaless_insert_raw_ttl_with_reqid
             {
-                res = RawRes::from_ptr(self.c.clone(), unsafe {
+                res = unsafe {
                     taos_schemaless_insert_raw_ttl_with_reqid(
                         self.as_ptr(),
-                        data.into_c_str().as_ptr(),
+                        data.as_ptr(),
                         length,
                         &mut total_rows,
                         sml.protocol() as c_int,
@@ -1491,7 +1545,7 @@ impl RawTaos {
                         sml.ttl().unwrap(),
                         sml.req_id().unwrap(),
                     )
-                });
+                };
             } else {
                 unimplemented!("does not support schemaless")
             }
@@ -1500,55 +1554,56 @@ impl RawTaos {
             if let Some(taos_schemaless_insert_raw_with_reqid) =
                 self.c.taos_schemaless_insert_raw_with_reqid
             {
-                res = RawRes::from_ptr(self.c.clone(), unsafe {
+                res = unsafe {
                     taos_schemaless_insert_raw_with_reqid(
                         self.as_ptr(),
-                        data.into_c_str().as_ptr(),
+                        data.as_ptr(),
                         length,
                         &mut total_rows,
                         sml.protocol() as c_int,
                         sml.precision() as c_int,
                         sml.req_id().unwrap(),
                     )
-                });
+                };
             } else {
                 unimplemented!("does not support schemaless")
             }
         } else if sml.ttl().is_some() {
             tracing::trace!("sml insert with ttl: {}", sml.ttl().unwrap());
             if let Some(taos_schemaless_insert_raw_ttl) = self.c.taos_schemaless_insert_raw_ttl {
-                res = RawRes::from_ptr(self.c.clone(), unsafe {
+                res = unsafe {
                     taos_schemaless_insert_raw_ttl(
                         self.as_ptr(),
-                        data.into_c_str().as_ptr(),
+                        data.as_ptr(),
                         length,
                         &mut total_rows,
                         sml.protocol() as c_int,
                         sml.precision() as c_int,
                         sml.ttl().unwrap(),
                     )
-                });
+                };
             } else {
                 unimplemented!("does not support schemaless")
             }
         } else {
             tracing::trace!("sml insert without req_id and ttl");
             if let Some(taos_schemaless_insert_raw) = self.c.taos_schemaless_insert_raw {
-                res = RawRes::from_ptr(self.c.clone(), unsafe {
+                res = unsafe {
                     taos_schemaless_insert_raw(
                         self.as_ptr(),
-                        data.into_c_str().as_ptr(),
+                        data.as_ptr(),
                         length,
                         &mut total_rows,
                         sml.protocol() as c_int,
                         sml.precision() as c_int,
                     )
-                });
+                };
             } else {
                 unimplemented!("does not support schemaless")
             }
         }
 
+        let res = RawRes::from_ptr(self.c.clone(), res);
         tracing::trace!("sml total rows: {}", total_rows);
         match res {
             Ok(mut raw_res) => {
@@ -1587,7 +1642,7 @@ impl RawRes {
     }
 
     #[inline]
-    fn errno(&self) -> Code {
+    pub(crate) fn errno(&self) -> Code {
         unsafe { (self.c.taos_errno)(self.as_ptr()) & 0xffff }.into()
     }
 
@@ -1601,11 +1656,15 @@ impl RawRes {
     }
 
     #[inline]
-    pub fn with_code(self, code: Code) -> Result<Self, RawError> {
+    pub fn with_code(mut self, code: Code) -> Result<Self, RawError> {
         if code.success() {
             Ok(self)
         } else {
-            Err(RawError::new(code, self.err_as_str()))
+            let error = RawError::new(code, self.err_as_str());
+            if !self.ptr.is_null() {
+                self.free_result();
+            }
+            Err(error)
         }
     }
 
@@ -1902,7 +1961,9 @@ impl RawRes {
                             // has a block
                             let block = match api.taos_result_block {
                                 Some(f) => (f)(res).read() as _,
-                                None => todo!(),
+                                None => panic!(
+                                    "taos_result_block is not available in the loaded native library"
+                                ),
                             };
                             state
                                 .result
@@ -2137,6 +2198,429 @@ pub struct BlockState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use taos_query::common::{SchemalessProtocol, SmlDataBuilder};
+
+    const ERROR_CODE: i32 = 0x060b;
+    const ERROR_MESSAGE: &str = "Timestamp data out of range";
+
+    #[derive(Default)]
+    struct Counts {
+        allocated: AtomicUsize,
+        freed: AtomicUsize,
+        statements_closed: AtomicUsize,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SchemalessInsertArgs {
+        ttl: i32,
+        req_id: u64,
+        table_name_key: Option<Vec<u8>>,
+    }
+
+    struct Connection {
+        counts: Arc<Counts>,
+        code: i32,
+        schemaless_insert_args: Mutex<Vec<SchemalessInsertArgs>>,
+    }
+
+    struct Result {
+        counts: Arc<Counts>,
+        code: i32,
+        message: CString,
+    }
+
+    unsafe extern "C" fn query(conn: *mut TAOS, _: *const c_char) -> *mut TAOS_RES {
+        let conn = &*conn.cast::<Connection>();
+        conn.counts.allocated.fetch_add(1, Ordering::SeqCst);
+        Box::into_raw(Box::new(Result {
+            counts: conn.counts.clone(),
+            code: conn.code,
+            message: CString::new(ERROR_MESSAGE).unwrap(),
+        }))
+        .cast()
+    }
+
+    unsafe extern "C" fn query_with_req_id(
+        conn: *mut TAOS,
+        sql: *const c_char,
+        _: u64,
+    ) -> *mut TAOS_RES {
+        query(conn, sql)
+    }
+
+    unsafe extern "C" fn errno(ptr: *const TAOS) -> c_int {
+        if ptr.is_null() {
+            ERROR_CODE
+        } else {
+            (*ptr.cast::<Result>()).code
+        }
+    }
+
+    unsafe extern "C" fn errstr(ptr: *const TAOS) -> *const c_char {
+        if ptr.is_null() {
+            c"connection error".as_ptr()
+        } else {
+            (*ptr.cast::<Result>()).message.as_ptr()
+        }
+    }
+
+    unsafe extern "C" fn free_result(ptr: *mut TAOS_RES) {
+        assert!(!ptr.is_null());
+        let result = Box::from_raw(ptr.cast::<Result>());
+        result.counts.freed.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn close(_: *mut TAOS) {}
+
+    fn fixture(code: i32) -> (Box<Connection>, RawTaos) {
+        let mut api = ApiEntry::open_default().expect("libtaos is required by native driver tests");
+        api.taos_query = query;
+        api.taos_query_with_reqid = Some(query_with_req_id);
+        api.taos_errno = errno;
+        api.taos_errstr = errstr;
+        api.taos_free_result = free_result;
+        api.taos_close = close;
+        let mut connection = Box::new(Connection {
+            counts: Arc::new(Counts::default()),
+            code,
+            schemaless_insert_args: Mutex::default(),
+        });
+        let raw =
+            RawTaos::new(Arc::new(api), (&mut *connection as *mut Connection).cast()).unwrap();
+        (connection, raw)
+    }
+
+    fn assert_error(error: RawError) {
+        assert_eq!(error.code(), Code::from(ERROR_CODE));
+        assert!(error.to_string().contains(ERROR_MESSAGE));
+    }
+
+    unsafe extern "C" fn insert_schemaless(
+        conn: *mut TAOS,
+        lines: *const c_char,
+        _: c_int,
+        _: *mut i32,
+        _: c_int,
+        _: c_int,
+    ) -> *mut TAOS_RES {
+        query(conn, lines)
+    }
+
+    unsafe extern "C" fn insert_schemaless_with_key(
+        conn: *mut TAOS,
+        lines: *const c_char,
+        length: c_int,
+        rows: *mut i32,
+        protocol: c_int,
+        precision: c_int,
+        ttl: i32,
+        req_id: i64,
+        table_name_key: *const c_char,
+    ) -> *mut TAOS_RES {
+        let connection = &*conn.cast::<Connection>();
+        let table_name_key =
+            (!table_name_key.is_null()).then(|| CStr::from_ptr(table_name_key).to_bytes().to_vec());
+        let mut args = connection.schemaless_insert_args.lock().unwrap();
+        args.push(SchemalessInsertArgs {
+            ttl,
+            req_id: req_id as u64,
+            table_name_key,
+        });
+        insert_schemaless(conn, lines, length, rows, protocol, precision)
+    }
+
+    #[test]
+    fn schemaless_put_propagates_new_api_error_without_retrying() {
+        const TTL: i32 = 7;
+        const REQ_ID: u64 = 0x8000_0000_0000_002a;
+        let (conn, mut raw) = fixture(ERROR_CODE);
+        let api = Arc::get_mut(&mut raw.c).unwrap();
+        api.taos_schemaless_insert_raw = Some(insert_schemaless);
+        api.taos_schemaless_insert_raw_ttl_with_reqid_tbname_key = Some(insert_schemaless_with_key);
+        let mut builder = SmlDataBuilder::default();
+        builder
+            .protocol(SchemalessProtocol::Line)
+            .data(vec!["meters,host=host1 current=2i 0".to_owned()]);
+
+        let invalid = builder.table_name_key("host\0name").build().unwrap();
+        assert_eq!(raw.put(&invalid).unwrap_err().code(), Code::INVALID_PARA);
+        assert_eq!(conn.counts.allocated.load(Ordering::SeqCst), 0);
+
+        let data = builder
+            .table_name_key("host")
+            .ttl(TTL)
+            .req_id(REQ_ID)
+            .build()
+            .unwrap();
+        assert_error(raw.put(&data).unwrap_err());
+        assert_eq!(
+            conn.schemaless_insert_args.lock().unwrap().as_slice(),
+            &[SchemalessInsertArgs {
+                ttl: TTL,
+                req_id: REQ_ID,
+                table_name_key: Some(b"host".to_vec()),
+            }]
+        );
+        assert_eq!(conn.counts.allocated.load(Ordering::SeqCst), 1);
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn schemaless_put_passes_null_for_missing_or_empty_key() {
+        let (conn, mut raw) = fixture(0);
+        let api = Arc::get_mut(&mut raw.c).unwrap();
+        api.taos_schemaless_insert_raw = Some(insert_schemaless);
+        api.taos_schemaless_insert_raw_ttl_with_reqid_tbname_key = Some(insert_schemaless_with_key);
+        let mut builder = SmlDataBuilder::default();
+        builder
+            .protocol(SchemalessProtocol::Line)
+            .data(vec!["meters,host=host1 current=2i 0".to_owned()]);
+
+        raw.put(&builder.build().unwrap()).unwrap();
+        raw.put(&builder.table_name_key("").build().unwrap())
+            .unwrap();
+
+        let args = conn.schemaless_insert_args.lock().unwrap();
+        let expected = SchemalessInsertArgs {
+            ttl: 0,
+            req_id: 0,
+            table_name_key: None,
+        };
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], expected, "omitted key");
+        assert_eq!(args[1], expected, "empty key");
+    }
+
+    #[test]
+    fn schemaless_put_on_old_library_rejects_nonempty_key() {
+        let (conn, mut raw) = fixture(0);
+        let api = Arc::get_mut(&mut raw.c).unwrap();
+        api.taos_schemaless_insert_raw = Some(insert_schemaless);
+        api.taos_schemaless_insert_raw_ttl_with_reqid_tbname_key = None;
+        let mut builder = SmlDataBuilder::default();
+        builder
+            .protocol(SchemalessProtocol::Line)
+            .data(vec!["meters,host=host1 current=2i 0".to_owned()]);
+
+        let data = builder.table_name_key("host").build().unwrap();
+        let error = raw.put(&data).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("does not support table_name_key"));
+        assert_eq!(conn.counts.allocated.load(Ordering::SeqCst), 0);
+
+        let data = builder.table_name_key("").build().unwrap();
+        raw.put(&data).unwrap();
+        assert_eq!(conn.counts.allocated.load(Ordering::SeqCst), 1);
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn result_lifecycle_repeated_failed_queries_release_every_result() {
+        let (conn, raw) = fixture(ERROR_CODE);
+        for req_id in 0..10_000 {
+            assert_error(raw.query("insert into t values (0, 1)").unwrap_err());
+            assert_error(
+                raw.query_with_req_id("insert into t values (0, 1)", req_id)
+                    .unwrap_err(),
+            );
+        }
+        assert_eq!(conn.counts.allocated.load(Ordering::SeqCst), 20_000);
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 20_000);
+    }
+
+    #[tokio::test]
+    async fn result_lifecycle_repeated_failed_async_exec_with_req_id_releases_every_result() {
+        let (conn, raw) = fixture(ERROR_CODE);
+        let taos = crate::Taos { raw };
+        for req_id in 0..10_000 {
+            assert_error(
+                taos_query::AsyncQueryable::exec_with_req_id(
+                    &taos,
+                    "insert into t values (0, 1)",
+                    req_id,
+                )
+                .await
+                .unwrap_err(),
+            );
+        }
+        assert_eq!(conn.counts.allocated.load(Ordering::SeqCst), 10_000);
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 10_000);
+    }
+
+    #[test]
+    fn result_lifecycle_explicit_error_code_releases_result_and_preserves_message() {
+        let (conn, raw) = fixture(0);
+        let ptr = unsafe { query(raw.as_ptr(), c"select 1".as_ptr()) };
+        assert_error(RawRes::from_ptr_with_code(raw.c, ptr, ERROR_CODE.into()).unwrap_err());
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn result_lifecycle_successful_result_is_released_only_when_result_set_is_dropped() {
+        let (conn, raw) = fixture(0);
+        for result in [raw.query("select 1"), raw.query_with_req_id("select 1", 1)] {
+            let result = crate::ResultSet::new(result.unwrap());
+            let freed = conn.counts.freed.load(Ordering::SeqCst);
+            assert!(freed < conn.counts.allocated.load(Ordering::SeqCst));
+            drop(result);
+            assert_eq!(conn.counts.freed.load(Ordering::SeqCst), freed + 1);
+        }
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn result_lifecycle_null_error_result_preserves_global_error_without_freeing() {
+        let (conn, raw) = fixture(ERROR_CODE);
+        let error = RawRes::from_ptr(raw.c, std::ptr::null_mut()).unwrap_err();
+        assert_eq!(error.code(), Code::from(ERROR_CODE));
+        assert!(error.to_string().contains("connection error"));
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn result_lifecycle_unowned_error_result_is_left_for_its_owner() {
+        let (conn, raw) = fixture(ERROR_CODE);
+        let ptr = unsafe { query(raw.as_ptr(), c"select 1".as_ptr()) };
+        let result = unsafe { RawRes::from_ptr_unowned(raw.c, ptr) };
+        assert_error(result.with_code(ERROR_CODE.into()).unwrap_err());
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 0);
+        unsafe { free_result(ptr) };
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 1);
+    }
+
+    struct Statement {
+        result: *mut TAOS_RES,
+        counts: Arc<Counts>,
+    }
+
+    unsafe extern "C" fn stmt_init(conn: *mut TAOS) -> *mut TAOS_STMT {
+        Box::into_raw(Box::new(Statement {
+            result: query(conn, c"select 1".as_ptr()),
+            counts: (*conn.cast::<Connection>()).counts.clone(),
+        }))
+        .cast()
+    }
+
+    unsafe extern "C" fn stmt_use_result(stmt: *mut TAOS_STMT) -> *mut TAOS_RES {
+        (*stmt.cast::<Statement>()).result
+    }
+
+    unsafe extern "C" fn stmt_use_result_transferred(stmt: *mut TAOS_STMT) -> *mut TAOS_RES {
+        let stmt = &mut *stmt.cast::<Statement>();
+        std::mem::replace(&mut stmt.result, std::ptr::null_mut())
+    }
+
+    unsafe extern "C" fn stmt_close(stmt: *mut TAOS_STMT) -> c_int {
+        let stmt = Box::from_raw(stmt.cast::<Statement>());
+        stmt.counts.statements_closed.fetch_add(1, Ordering::SeqCst);
+        if !stmt.result.is_null() {
+            free_result(stmt.result);
+        }
+        0
+    }
+
+    unsafe extern "C" fn count_premature_result_release(ptr: *mut TAOS_RES) {
+        let result = &*ptr.cast::<Result>();
+        result.counts.freed.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn stmt_fixture(code: i32) -> (Box<Connection>, RawTaos, crate::stmt::RawStmt) {
+        stmt_fixture_for_version(code, "3.3.6.70")
+    }
+
+    fn stmt_fixture_for_version(
+        code: i32,
+        version: &str,
+    ) -> (Box<Connection>, RawTaos, crate::stmt::RawStmt) {
+        let (conn, mut raw) = fixture(code);
+        let api = Arc::get_mut(&mut raw.c).unwrap();
+        api.version = version.to_string();
+        api.stmt.taos_stmt_init = stmt_init;
+        if api.is_v3() {
+            api.taos_free_result = count_premature_result_release;
+            api.stmt.taos_stmt_use_result = stmt_use_result;
+        } else {
+            api.stmt.taos_stmt_use_result = stmt_use_result_transferred;
+        }
+        api.stmt.taos_stmt_close = stmt_close;
+        let stmt = crate::stmt::RawStmt::from_raw_taos(&raw);
+        (conn, raw, stmt)
+    }
+
+    #[test]
+    fn result_lifecycle_failed_stmt_result_is_released_only_on_stmt_close() {
+        let (conn, _raw, mut stmt) = stmt_fixture(ERROR_CODE);
+        for _ in 0..2 {
+            assert_error(stmt.use_result().unwrap_err());
+            assert_eq!(conn.counts.allocated.load(Ordering::SeqCst), 1);
+            assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 0);
+            assert_eq!(conn.counts.statements_closed.load(Ordering::SeqCst), 0);
+        }
+        drop(stmt);
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 1);
+        assert_eq!(conn.counts.statements_closed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn result_lifecycle_successful_stmt_result_is_released_only_on_stmt_close() {
+        let (conn, _raw, mut stmt) = stmt_fixture(0);
+        let result = stmt.use_result().unwrap();
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 0);
+        drop(result);
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 0);
+        assert_eq!(conn.counts.statements_closed.load(Ordering::SeqCst), 0);
+        drop(stmt);
+        assert_eq!(conn.counts.allocated.load(Ordering::SeqCst), 1);
+        assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 1);
+        assert_eq!(conn.counts.statements_closed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn result_lifecycle_v2_stmt_transferred_result_is_released_on_result_set_drop() {
+        for version in ["2.6.0.16", "2.6.0.65"] {
+            let (conn, _raw, mut stmt) = stmt_fixture_for_version(0, version);
+            let result = stmt.use_result().unwrap();
+            assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 0);
+            drop(result);
+            assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 1);
+            drop(stmt);
+            assert_eq!(conn.counts.allocated.load(Ordering::SeqCst), 1);
+            assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 1);
+            assert_eq!(conn.counts.statements_closed.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn result_lifecycle_v2_stmt_transferred_result_outlives_statement() {
+        for version in ["2.6.0.16", "2.6.0.65"] {
+            let (conn, _raw, mut stmt) = stmt_fixture_for_version(0, version);
+            let result = stmt.use_result().unwrap();
+            drop(stmt);
+            assert_eq!(conn.counts.statements_closed.load(Ordering::SeqCst), 1);
+            assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 0);
+            drop(result);
+            assert_eq!(conn.counts.allocated.load(Ordering::SeqCst), 1);
+            assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn result_lifecycle_v2_stmt_transferred_error_result_is_released_immediately() {
+        for version in ["2.6.0.16", "2.6.0.65"] {
+            let (conn, _raw, mut stmt) = stmt_fixture_for_version(ERROR_CODE, version);
+            assert_error(stmt.use_result().unwrap_err());
+            assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 1);
+            drop(stmt);
+            assert_eq!(conn.counts.allocated.load(Ordering::SeqCst), 1);
+            assert_eq!(conn.counts.freed.load(Ordering::SeqCst), 1);
+            assert_eq!(conn.counts.statements_closed.load(Ordering::SeqCst), 1);
+        }
+    }
 
     #[test]
     fn test_connect_with_retries_reports_null_connect_without_error_code() {

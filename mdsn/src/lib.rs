@@ -670,19 +670,17 @@ impl Dsn {
                 let path = conf.get(..question_pos).map(str::to_string);
                 let params = conf.get(question_pos + 1..).map(str::to_string);
                 dsn.path = path;
-                dsn.params = params
-                    .map(|s| {
-                        s.split('&')
-                            .map(|p| {
-                                if let Some((k, v)) = p.split_once('=') {
-                                    (percent_decode(k.to_string()), percent_decode(v.to_string()))
-                                } else {
-                                    (percent_decode(p.to_string()), percent_decode(String::new()))
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                dsn.params = params.map_or_else(Default::default, |s| {
+                    s.split('&')
+                        .map(|p| {
+                            if let Some((k, v)) = p.split_once('=') {
+                                (percent_decode(k.to_string()), percent_decode(v.to_string()))
+                            } else {
+                                (percent_decode(p.to_string()), percent_decode(String::new()))
+                            }
+                        })
+                        .collect()
+                });
             } else {
                 dsn.path = Some(percent_decode(conf.to_string()));
             }

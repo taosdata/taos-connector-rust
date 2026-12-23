@@ -242,6 +242,11 @@ pub trait AsyncTBuilder: Sized + Send + Sync + 'static {
     /// Check a connection is still alive.
     async fn ping(&self, _: &mut Self::Target) -> RawResult<()>;
 
+    /// Validate an existing connection before allowing the async pool to reuse it.
+    async fn validate_pooled_connection(&self, conn: &mut Self::Target) -> RawResult<()> {
+        self.ping(conn).await
+    }
+
     /// Check if it's ready to connect.
     ///
     /// In most cases, just return true. `r2d2` will use this method to check if it's valid to create a connection.
@@ -392,7 +397,7 @@ impl<T: AsyncTBuilder> deadpool::managed::Manager for Manager<T> {
         conn: &mut Self::Type,
         _: &deadpool::managed::Metrics,
     ) -> deadpool::managed::RecycleResult<Self::Error> {
-        self.ping(conn).await.map_err(RawError::from_any)?;
+        self.manager.validate_pooled_connection(conn).await?;
         Ok(())
     }
 }
@@ -500,11 +505,11 @@ mod tests {
         }
 
         fn server_version(&self) -> RawResult<&str> {
-            todo!()
+            panic!("server_version is not available on the mock connection")
         }
 
         fn is_enterprise_edition(&self) -> RawResult<bool> {
-            todo!()
+            panic!("is_enterprise_edition is not available on the mock connection")
         }
 
         fn get_edition(&self) -> RawResult<Edition> {

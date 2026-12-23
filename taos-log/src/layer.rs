@@ -162,7 +162,7 @@ impl<Q, S, M> TaosLayer<Q, S, M> {
                 {
                     let fields = span.extensions().get::<RecordFields>().cloned();
                     if let Some(fields) = fields {
-                        kvs.extend(fields.0.into_iter());
+                        kvs.extend(fields.0);
                     }
                 }
             }

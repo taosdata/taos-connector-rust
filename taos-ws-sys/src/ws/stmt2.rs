@@ -37,7 +37,7 @@ use tracing::{debug, error, trace, Instrument};
 use crate::ws::error::*;
 use crate::ws::query::QueryResultSet;
 use crate::ws::{
-    ResultSet, ResultSetOperations, SafePtr, TaosResult, __taos_async_fn_t, TAOS, TAOS_RES,
+    __taos_async_fn_t, ResultSet, ResultSetOperations, SafePtr, TaosResult, TAOS, TAOS_RES,
 };
 
 #[allow(non_camel_case_types)]
@@ -903,7 +903,9 @@ impl From<&TaosError> for Stmt2ErrorSnapshot {
     }
 }
 
+#[derive(Default)]
 enum AsyncCompletion {
+    #[default]
     Idle,
     Pending {
         generation: u64,
@@ -915,12 +917,6 @@ enum AsyncCompletion {
         generation: u64,
         error: Stmt2ErrorSnapshot,
     },
-}
-
-impl Default for AsyncCompletion {
-    fn default() -> Self {
-        Self::Idle
-    }
 }
 
 #[derive(Default)]

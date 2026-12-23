@@ -28,6 +28,7 @@ pub(super) mod tmq {
     use std::ffi::CStr;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use taos_query::tmq::{Assignment, VGroupId};
     use taos_query::RawError;
@@ -272,12 +273,27 @@ pub(super) mod tmq {
             if let Some(handle) = self.thread_handle.take() {
                 let tmq_api = self.tmq_api.clone();
                 let safe_tmq = SafeTmqT(self.as_ptr());
+                // Results polled but never taken by the application are only
+                // owned by the queue, and `RawRes` does not free itself on
+                // drop. Keep a receiver alive until the poll thread exits so a
+                // result it is still delivering lands in the queue instead of
+                // being dropped with the channel, then free all of them before
+                // closing the consumer.
+                let msg_receiver = self.msg_receiver.clone();
 
                 std::thread::spawn(move || {
                     tracing::trace!("Waiting for worker thread to finish");
+                    while !handle.is_finished() {
+                        match msg_receiver.recv_timeout(Duration::from_millis(100)) {
+                            Ok(res) => free_undelivered(res),
+                            Err(flume::RecvTimeoutError::Timeout) => {}
+                            Err(flume::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
                     if let Err(err) = handle.join() {
                         tracing::error!("Failed to join worker thread: {err:?}");
                     }
+                    msg_receiver.drain().for_each(free_undelivered);
 
                     let safe_tmq = safe_tmq;
                     unsafe {
@@ -480,9 +496,10 @@ pub(super) mod tmq {
                     let raw = unsafe { RawRes::from_ptr_unchecked(api.clone(), res) };
                     // Bounded queue: block under backpressure instead of ever
                     // dropping a polled message. `send` only fails when the
-                    // consumer is gone.
-                    if msg_sender.send(Ok(raw)).is_err() {
+                    // consumer is gone; free the result it hands back.
+                    if let Err(err) = msg_sender.send(Ok(raw)) {
                         trace!("Receiver has been closed, exit thread.");
+                        free_undelivered(err.into_inner());
                         break;
                     }
                 }
@@ -511,6 +528,13 @@ pub(super) mod tmq {
     impl Drop for RawTmq {
         fn drop(&mut self) {
             self.unsubscribe();
+        }
+    }
+
+    /// Frees a poll result that never reached the application.
+    fn free_undelivered(res: RawResult<RawRes>) {
+        if let Ok(mut raw) = res {
+            raw.free_result();
         }
     }
 
@@ -585,6 +609,163 @@ pub(super) mod tmq {
             std::thread::sleep(Duration::from_millis(100));
             drop(rx);
             assert!(handle.join().expect("producer thread panicked").is_err());
+        }
+
+        /// Results polled but never handed to the application must be freed
+        /// when the consumer is dropped, otherwise every consumer dropped
+        /// after a timed-out take leaks a whole poll response.
+        mod lifecycle {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::{Arc, Mutex, MutexGuard};
+            use std::time::{Duration, Instant};
+
+            use super::super::RawTmq;
+            use crate::raw::ApiEntry;
+            use crate::types::{tmq_resp_err_t, tmq_t, TAOS_RES};
+
+            static SERIAL: Mutex<()> = Mutex::new(());
+            static HOLD_POLL: AtomicBool = AtomicBool::new(false);
+            static RELEASE_POLL: AtomicBool = AtomicBool::new(false);
+            static POLL_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+            static POLL_ENTERED: AtomicUsize = AtomicUsize::new(0);
+            static POLLED: AtomicUsize = AtomicUsize::new(0);
+            static FREED: AtomicUsize = AtomicUsize::new(0);
+            static FREED_AT_CLOSE: AtomicUsize = AtomicUsize::new(0);
+            static CLOSED: AtomicUsize = AtomicUsize::new(0);
+
+            /// Mock poll. With `HOLD_POLL` set it signals `POLL_ENTERED` and
+            /// blocks until the test sets `RELEASE_POLL` or the wait times out.
+            unsafe extern "C" fn poll(_: *mut tmq_t, _: i64) -> *mut TAOS_RES {
+                POLL_ENTERED.fetch_add(1, Ordering::SeqCst);
+                if HOLD_POLL.load(Ordering::SeqCst)
+                    && !wait_for(|| RELEASE_POLL.load(Ordering::SeqCst))
+                {
+                    POLL_TIMED_OUT.store(true, Ordering::SeqCst);
+                    return std::ptr::null_mut();
+                }
+                POLLED.fetch_add(1, Ordering::SeqCst);
+                Box::into_raw(Box::new(0u64)).cast()
+            }
+
+            unsafe extern "C" fn free_result(res: *mut TAOS_RES) {
+                drop(Box::from_raw(res.cast::<u64>()));
+                FREED.fetch_add(1, Ordering::SeqCst);
+            }
+
+            unsafe extern "C" fn unsubscribe(_: *mut tmq_t) -> tmq_resp_err_t {
+                tmq_resp_err_t(0)
+            }
+
+            unsafe extern "C" fn close(_: *mut tmq_t) -> tmq_resp_err_t {
+                FREED_AT_CLOSE.store(FREED.load(Ordering::SeqCst), Ordering::SeqCst);
+                CLOSED.fetch_add(1, Ordering::SeqCst);
+                tmq_resp_err_t(0)
+            }
+
+            fn fixture(hold_poll: bool) -> (MutexGuard<'static, ()>, RawTmq) {
+                let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                HOLD_POLL.store(hold_poll, Ordering::SeqCst);
+                RELEASE_POLL.store(false, Ordering::SeqCst);
+                POLL_TIMED_OUT.store(false, Ordering::SeqCst);
+                for counter in [&POLL_ENTERED, &POLLED, &FREED, &FREED_AT_CLOSE, &CLOSED] {
+                    counter.store(0, Ordering::SeqCst);
+                }
+
+                let mut api =
+                    ApiEntry::open_default().expect("libtaos is required by native driver tests");
+                api.taos_free_result = free_result;
+                let mut tmq_api = api.tmq.expect("libtaos without tmq support");
+                tmq_api.tmq_consumer_poll = poll;
+                tmq_api.tmq_unsubscribe = unsubscribe;
+                tmq_api.tmq_consumer_close = close;
+
+                let mut tmq = RawTmq::new(
+                    Arc::new(api),
+                    Arc::new(tmq_api),
+                    std::ptr::NonNull::<tmq_t>::dangling().as_ptr(),
+                    500,
+                );
+                tmq.spawn_thread();
+                (serial, tmq)
+            }
+
+            fn wait_for(cond: impl Fn() -> bool) -> bool {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !cond() {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                true
+            }
+
+            fn wait_until(what: &str, cond: impl Fn() -> bool) {
+                assert!(wait_for(cond), "timed out waiting for {what}");
+            }
+
+            /// Waits for the consumer to be closed and returns how many polled
+            /// results were still unfreed at that moment.
+            fn unfreed_at_close() -> usize {
+                wait_until("consumer close", || CLOSED.load(Ordering::SeqCst) == 1);
+                let polled = POLLED.load(Ordering::SeqCst);
+                assert!(polled > 0, "nothing was polled");
+                polled - FREED_AT_CLOSE.load(Ordering::SeqCst)
+            }
+
+            #[test]
+            fn queued_result_is_freed_on_drop() {
+                let (_serial, tmq) = fixture(false);
+                {
+                    // A take that times out leaves the fetched result queued.
+                    let _demand = tmq.demand_guard();
+                    wait_until("a queued result", || tmq.msg_receiver().is_full());
+                }
+                drop(tmq);
+                assert_eq!(unfreed_at_close(), 0);
+            }
+
+            #[test]
+            fn in_flight_result_is_freed_on_drop() {
+                let (_serial, tmq) = fixture(true);
+                let demand = tmq.demand_guard();
+                let poll_entered = wait_for(|| POLL_ENTERED.load(Ordering::SeqCst) == 1);
+                // Drop the consumer while `tmq_consumer_poll` is still blocked.
+                drop(tmq);
+                let polled_before_release = POLLED.load(Ordering::SeqCst);
+                let closed_before_release = CLOSED.load(Ordering::SeqCst);
+                RELEASE_POLL.store(true, Ordering::SeqCst);
+                drop(demand);
+
+                wait_until("consumer close", || CLOSED.load(Ordering::SeqCst) == 1);
+                assert!(
+                    !POLL_TIMED_OUT.load(Ordering::SeqCst),
+                    "timed out waiting for poll release"
+                );
+                assert!(poll_entered, "timed out waiting for poll entry");
+                assert_eq!(polled_before_release, 0, "poll returned before release");
+                assert_eq!(closed_before_release, 0, "closed while poll in flight");
+                assert_eq!(POLL_ENTERED.load(Ordering::SeqCst), 1);
+                assert_eq!(POLLED.load(Ordering::SeqCst), 1);
+                assert_eq!(FREED_AT_CLOSE.load(Ordering::SeqCst), 1);
+                assert_eq!(FREED.load(Ordering::SeqCst), 1, "freed exactly once");
+            }
+
+            #[test]
+            fn delivered_result_stays_with_the_caller() {
+                let (_serial, tmq) = fixture(false);
+                let mut raw = {
+                    let _demand = tmq.demand_guard();
+                    tmq.msg_receiver()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("a delivered result")
+                        .expect("poll succeeded")
+                };
+                drop(tmq);
+                assert_eq!(unfreed_at_close(), 1, "only the delivered result is live");
+                raw.free_result();
+                assert_eq!(FREED.load(Ordering::SeqCst), POLLED.load(Ordering::SeqCst));
+            }
         }
     }
 }

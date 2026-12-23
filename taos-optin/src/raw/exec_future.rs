@@ -92,7 +92,10 @@ impl Future for ExecFuture<'_, '_> {
 
         if let Some((result, cost)) = state.result.take() {
             let d = state.time.elapsed();
-            tracing::trace!("Waken {:?} after callback received", d - cost);
+            tracing::trace!(
+                "Waken {:?} after callback received",
+                d.checked_sub(cost).unwrap()
+            );
             Poll::Ready(result)
         } else {
             if state.waiting.load(Ordering::SeqCst) {

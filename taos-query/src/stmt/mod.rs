@@ -50,7 +50,7 @@ where
     fn affected_rows(&self) -> usize;
 
     fn result_set(&mut self) -> RawResult<Q::ResultSet> {
-        todo!()
+        panic!("statement result set is not supported by this connector")
     }
 }
 
@@ -83,6 +83,6 @@ where
     async fn affected_rows(&self) -> usize;
 
     async fn result_set(&mut self) -> RawResult<Q::AsyncResultSet> {
-        todo!()
+        panic!("statement result set is not supported by this connector")
     }
 }

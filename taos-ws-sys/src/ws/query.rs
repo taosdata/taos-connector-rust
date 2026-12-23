@@ -39,7 +39,7 @@ use crate::ws::error::{
     clear_err_and_ret_succ, format_errno, set_err_and_get_code, TaosError, TaosMaybeError,
 };
 use crate::ws::{
-    config, ResultSet, ResultSetOperations, Row, SafePtr, TaosResult, __taos_async_fn_t, TAOS,
+    __taos_async_fn_t, config, ResultSet, ResultSetOperations, Row, SafePtr, TaosResult, TAOS,
     TAOS_FIELD, TAOS_FIELD_E, TAOS_RES, TAOS_ROW,
 };
 
@@ -1260,7 +1260,7 @@ impl ResultSetOperations for QueryResultSet {
     }
 
     fn tmq_get_offset(&self) -> Offset {
-        todo!()
+        panic!("query result set does not have a TMQ offset")
     }
 
     fn tmq_get_vgroup_offset(&self) -> i64 {

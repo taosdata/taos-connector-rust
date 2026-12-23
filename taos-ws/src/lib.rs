@@ -45,7 +45,7 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct};
 use taos_query::prelude::Code;
-use taos_query::util::{generate_req_id, Edition};
+use taos_query::util::{generate_req_id, Edition, ShowGrants};
 use taos_query::{DsnError, IntoDsn, RawError, RawResult};
 use tokio::time;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
@@ -293,14 +293,10 @@ impl taos_query::TBuilder for TaosBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> =
-                Queryable::query_one(&taos, "show grants");
+            let grant: RawResult<Option<ShowGrants>> = Queryable::query_one(&taos, "show grants");
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    expired.trim() == "false" || expired.trim() == "unlimited",
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 tracing::warn!(
                     "Can't check enterprise edition with either \"show cluster\" or \"show grants\""
@@ -331,14 +327,10 @@ impl taos_query::TBuilder for TaosBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> =
-                Queryable::query_one(&taos, "show grants");
+            let grant: RawResult<Option<ShowGrants>> = Queryable::query_one(&taos, "show grants");
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    expired.trim() == "false" || expired.trim() == "unlimited",
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 tracing::warn!(
                     "Can't check enterprise edition with either \"show cluster\" or \"show grants\""
@@ -366,6 +358,24 @@ impl taos_query::AsyncTBuilder for TaosBuilder {
         taos_query::AsyncQueryable::exec(taos, "select server_version()")
             .await
             .map(|_| ())
+    }
+
+    async fn validate_pooled_connection(&self, conn: &mut Self::Target) -> RawResult<()> {
+        if !conn.has_cached_requests() {
+            tokio::time::timeout(self.conn_timeout, conn.client().wait_for_reconnect())
+                .await
+                .map_err(|err| {
+                    RawError::from_any(err)
+                        .context("Timed out waiting for pooled WebSocket reconnection")
+                })??;
+            if !conn.has_cached_requests() {
+                return Ok(());
+            }
+        }
+
+        Err(RawError::from_string(
+            "Pooled WebSocket connection has unanswered requests",
+        ))
     }
 
     async fn ready(&self) -> bool {
@@ -414,15 +424,11 @@ impl taos_query::AsyncTBuilder for TaosBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> =
+            let grant: RawResult<Option<ShowGrants>> =
                 AsyncQueryable::query_one(&taos, "show grants").await;
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    // Valid choices: false/unlimited, otherwise expired.
-                    !(expired.trim() == "false" || expired.trim() == "unlimited"),
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 tracing::warn!(
                     "Can't check enterprise edition with either \"show cluster\" or \"show grants\""
@@ -458,15 +464,11 @@ impl taos_query::AsyncTBuilder for TaosBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> =
+            let grant: RawResult<Option<ShowGrants>> =
                 AsyncQueryable::query_one(&taos, "show grants").await;
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    // Valid choices: false/unlimited, otherwise expired.
-                    !(expired.trim() == "false" || expired.trim() == "unlimited"),
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 tracing::warn!(
                     "Can't check enterprise edition with either \"show cluster\" or \"show grants\""
@@ -1135,7 +1137,9 @@ impl TaosBuilder {
             return;
         }
 
-        let version = cluster::ClusterRegistry::global().update_cluster(&valid);
+        let mut candidates = self.addrs.read().unwrap().clone();
+        candidates.extend_from_slice(&valid);
+        let version = cluster::ClusterRegistry::global().update_cluster(&candidates);
         if self.merge_addrs(&valid) {
             self.registry_version.store(version, Ordering::Release);
         }
@@ -1659,8 +1663,7 @@ mod tests {
     }
 
     #[test]
-    fn test_adapter_ha_merge_instances_uses_discovered_instances_without_active_addr_anchor(
-    ) -> Result<(), anyhow::Error> {
+    fn test_adapter_ha_merge_instances_associates_original_seed() -> Result<(), anyhow::Error> {
         let builder =
             TaosBuilder::from_dsn("ws://ha-builder-anchor-a.example:6041?adapter_ha=true")?;
 
@@ -1669,17 +1672,93 @@ mod tests {
             TaosBuilder::from_dsn("ws://ha-builder-anchor-b.example:6041?adapter_ha=true")?;
         let original_seed =
             TaosBuilder::from_dsn("ws://ha-builder-anchor-a.example:6041?adapter_ha=true")?;
-        let discovered_addrs = discovered_seed.addrs.read().unwrap().clone();
-        let original_addrs = original_seed.addrs.read().unwrap().clone();
+        let mut discovered_addrs = discovered_seed.addrs.read().unwrap().clone();
+        let mut original_addrs = original_seed.addrs.read().unwrap().clone();
+        discovered_addrs.sort();
+        original_addrs.sort();
 
         assert_eq!(
             discovered_addrs,
-            ["ha-builder-anchor-b.example:6041".to_string()]
+            [
+                "ha-builder-anchor-a.example:6041".to_string(),
+                "ha-builder-anchor-b.example:6041".to_string(),
+            ]
         );
-        assert_eq!(
-            original_addrs,
-            ["ha-builder-anchor-a.example:6041".to_string()]
-        );
+        assert_eq!(original_addrs, discovered_addrs);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_adapter_ha_merge_instances_associates_all_current_candidates(
+    ) -> Result<(), anyhow::Error> {
+        let builder = TaosBuilder::from_dsn(
+            "ws://ha-builder-candidates-a.example:6041,ha-builder-candidates-b.example:6041?adapter_ha=true",
+        )?;
+        let expected = [
+            "ha-builder-candidates-a.example:6041".to_string(),
+            "ha-builder-candidates-b.example:6041".to_string(),
+            "ha-builder-candidates-c.example:6041".to_string(),
+        ];
+
+        builder.merge_instances(vec![expected[2].clone(), expected[2].clone()]);
+
+        for seed in &expected {
+            let inherited = TaosBuilder::from_dsn(format!("ws://{seed}?adapter_ha=true"))?;
+            let mut addrs = inherited.addrs.read().unwrap().clone();
+            addrs.sort();
+            assert_eq!(addrs, expected);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_adapter_ha_merge_instances_keeps_known_clusters_separate() -> Result<(), anyhow::Error>
+    {
+        let registry = ClusterRegistry::global();
+        let first_seed = "ha-builder-conflict-a.example:6041".to_string();
+        let second_seed = "ha-builder-conflict-b.example:6041".to_string();
+        let discovered = "ha-builder-conflict-c.example:6041".to_string();
+        registry.update_cluster(std::slice::from_ref(&first_seed));
+        registry.update_cluster(std::slice::from_ref(&second_seed));
+        let builder = TaosBuilder::from_dsn(format!("ws://{first_seed}?adapter_ha=true"))?;
+
+        builder.merge_instances(vec![second_seed.clone(), discovered.clone()]);
+
+        for seed in [first_seed, second_seed, discovered] {
+            assert_eq!(
+                registry
+                    .expand_endpoints_with_version(std::slice::from_ref(&seed))
+                    .1,
+                [seed]
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_adapter_ha_merge_instances_ignores_empty_or_invalid_discovery(
+    ) -> Result<(), anyhow::Error> {
+        let registry = ClusterRegistry::global();
+        let builder = TaosBuilder::from_dsn(
+            "ws://ha-builder-empty-a.example:6041,ha-builder-empty-b.example:6041?adapter_ha=true",
+        )?;
+        let before = builder.addrs.read().unwrap().clone();
+
+        builder.merge_instances(Vec::new());
+        builder.merge_instances(vec!["invalid".to_string(), "localhost:0".to_string()]);
+
+        assert_eq!(*builder.addrs.read().unwrap(), before);
+        for seed in before {
+            assert_eq!(
+                registry
+                    .expand_endpoints_with_version(std::slice::from_ref(&seed))
+                    .1,
+                [seed]
+            );
+        }
 
         Ok(())
     }
@@ -1806,17 +1885,8 @@ mod tests {
         deduped.dedup();
         assert_eq!(deduped.len(), addrs_after_first.len());
 
-        let discovered_addrs: Vec<String> = addrs_after_first
-            .iter()
-            .filter(|addr| addr.as_str() != "localhost:6041")
-            .cloned()
-            .collect();
-        let registry_expected = if discovered_addrs.is_empty() {
-            addrs_after_first.clone()
-        } else {
-            discovered_addrs
-        };
-        let registry_seed = registry_expected[0].clone();
+        let registry_expected = addrs_after_first.clone();
+        let registry_seed = "localhost:6041".to_string();
         let registry_addrs = ClusterRegistry::global()
             .expand_endpoints_with_version(std::slice::from_ref(&registry_seed))
             .1;
@@ -2094,7 +2164,7 @@ mod tests {
                     let (mut ws_tx, mut ws_rx) = ws.split();
 
                     for _ in 0..5 {
-                        let _ = ws_tx.send(Message::ping(b"HELLO")).await;
+                        let _ = ws_tx.send(Message::ping(b"HELLO".as_slice())).await;
                     }
 
                     while let Some(res) = ws_rx.next().await {
@@ -2125,10 +2195,16 @@ mod tests {
             });
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let (_, server) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 8902), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 8902)))
+                .await
+                .expect("failed to bind to address");
+        let server = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 let _ = shutdown_rx.await;
-            });
+            })
+            .run();
 
         tokio::spawn(server);
 
@@ -2160,7 +2236,7 @@ mod tests {
                 ws.on_upgrade(move |ws| async move {
                     let (mut ws_tx, mut ws_rx) = ws.split();
 
-                    let _ = ws_tx.send(Message::pong(b"HELLO")).await;
+                    let _ = ws_tx.send(Message::pong(b"HELLO".as_slice())).await;
 
                     while let Some(res) = ws_rx.next().await {
                         let message = res.unwrap();
@@ -2190,10 +2266,16 @@ mod tests {
             });
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let (_, server) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 8903), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 8903)))
+                .await
+                .expect("failed to bind to address");
+        let server = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 let _ = shutdown_rx.await;
-            });
+            })
+            .run();
 
         tokio::spawn(server);
 
@@ -2253,10 +2335,16 @@ mod tests {
             });
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let (_, server) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 8906), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 8906)))
+                .await
+                .expect("failed to bind to address");
+        let server = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 let _ = shutdown_rx.await;
-            });
+            })
+            .run();
 
         tokio::spawn(server);
 

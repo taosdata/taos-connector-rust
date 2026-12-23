@@ -313,7 +313,7 @@ impl Config {
             return Ok(());
         }
 
-        files.sort_by(|a, b| b.1.cmp(&a.1));
+        files.sort_by_key(|a| std::cmp::Reverse(a.1));
 
         if !self.log_keep_days.is_zero() {
             let cutoff_time = Local::now().with_time(NaiveTime::MIN).unwrap() - self.log_keep_days;

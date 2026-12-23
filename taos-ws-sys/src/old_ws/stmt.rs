@@ -410,7 +410,7 @@ impl TaosMultiBind {
                     std::slice::from_raw_parts(self.buffer as _, self.length.read() as usize);
                 Value::Json(serde_json::from_slice(slice).unwrap())
             },
-            _ => todo!(),
+            ty => panic!("to_tag_value does not support bind type {ty}"),
         }
     }
 
@@ -562,11 +562,11 @@ impl TaosMultiBind {
                         .collect::<Vec<_>>();
                     json!(column)
                 }
-                Ty::VarBinary => todo!(),
-                Ty::Decimal => todo!(),
-                Ty::Blob => todo!(),
-                Ty::MediumBlob => todo!(),
-                _ => todo!(),
+                Ty::VarBinary => panic!("to_json does not support bind type VarBinary"),
+                Ty::Decimal => panic!("to_json does not support bind type Decimal"),
+                Ty::Blob => panic!("to_json does not support bind type Blob"),
+                Ty::MediumBlob => panic!("to_json does not support bind type MediumBlob"),
+                ty => panic!("to_json does not support bind type {ty}"),
             }
         }
     }

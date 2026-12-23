@@ -33,17 +33,14 @@ pub enum PrecisionError {
 
 /// The precision of a timestamp or a database.
 #[repr(i32)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, serde_repr::Serialize_repr)]
+#[derive(
+    Default, Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, serde_repr::Serialize_repr,
+)]
 pub enum Precision {
+    #[default]
     Millisecond = 0,
     Microsecond,
     Nanosecond,
-}
-
-impl Default for Precision {
-    fn default() -> Self {
-        Self::Millisecond
-    }
 }
 
 impl PartialEq<str> for Precision {

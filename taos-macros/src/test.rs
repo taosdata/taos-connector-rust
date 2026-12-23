@@ -23,18 +23,13 @@
 use proc_macro2::*;
 use quote::*;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Default, Debug, PartialEq, Eq)]
 enum Requires {
+    #[default]
     None,
     TaosOnly,
     WithDatabase,
     WithMulti,
-}
-
-impl Default for Requires {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -184,7 +179,7 @@ impl Attr {
                     let _ = iter.next();
                     let value = iter.next().expect(EXPECT);
                     match value {
-                        TokenTree::Literal(value) => attr.naming = Some(value.clone()),
+                        TokenTree::Literal(value) => attr.naming = Some(value),
                         _ => unreachable!("expect {EXPECT}"),
                     }
                 }
@@ -193,7 +188,7 @@ impl Attr {
                     let _ = iter.next();
                     let value = iter.next().expect(EXPECT);
                     match value {
-                        TokenTree::Literal(value) => attr.dropping = Some(value.clone()),
+                        TokenTree::Literal(value) => attr.dropping = Some(value),
                         _ => unreachable!("expect {EXPECT}"),
                     }
                 }
@@ -202,7 +197,7 @@ impl Attr {
                     let _ = iter.next();
                     let value = iter.next().expect(EXPECT);
                     match value {
-                        TokenTree::Literal(value) => attr.precision = Some(value.clone()),
+                        TokenTree::Literal(value) => attr.precision = Some(value),
                         _ => unreachable!("expect {EXPECT}"),
                     }
                 }
@@ -212,7 +207,7 @@ impl Attr {
                     let _ = iter.next();
                     let value = iter.next().expect(EXPECT);
                     match value {
-                        TokenTree::Literal(value) => attr.log_level = Some(value.clone()),
+                        TokenTree::Literal(value) => attr.log_level = Some(value),
                         _ => unreachable!("expect {EXPECT}"),
                     }
                 }

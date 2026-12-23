@@ -91,10 +91,13 @@ impl WsTaos {
     pub async fn from_dsn<T: IntoDsn>(dsn: T) -> RawResult<Arc<Self>> {
         let dsn = dsn.into_dsn()?;
         let builder = TaosBuilder::from_dsn(dsn)?;
-        Self::from_builder(&builder).await
+        Self::from_builder(&builder, Arc::default()).await
     }
 
-    pub(super) async fn from_builder(builder: &TaosBuilder) -> RawResult<Arc<Self>> {
+    pub(super) async fn from_builder(
+        builder: &TaosBuilder,
+        cache: Arc<super::conn::MessageCache>,
+    ) -> RawResult<Arc<Self>> {
         let conn_id = generate_req_id();
         let span = tracing::info_span!("ws_conn", conn_id = conn_id);
 
@@ -135,6 +138,7 @@ impl WsTaos {
                 query_sender,
                 message_rx,
                 close_token,
+                cache,
             )
             .instrument(span),
         );
@@ -1258,6 +1262,7 @@ pub enum WS_ERROR_NO {
     DE_ERROR = 0xE007,
     WEBSOCKET_DISCONNECTED = 0xE008,
     TLS_ERROR = 0xE009,
+    POLL_STALL = 0xE00A,
 }
 
 impl WS_ERROR_NO {

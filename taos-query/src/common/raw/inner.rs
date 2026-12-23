@@ -585,7 +585,7 @@ impl RawBlock {
                         );
                     }
                 }
-                _ => todo!(),
+                ty => panic!("raw block does not support column type {ty}"),
             }
         }
 

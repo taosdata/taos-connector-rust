@@ -52,7 +52,7 @@ where
             Ty::Timestamp => Self::from_timestamp(v.as_timestamp()),
             Ty::VarChar => Self::from_varchar(v.as_var_char()),
             Ty::NChar => Self::from_nchar(v.as_nchar()),
-            Ty::Json => todo!(),
+            Ty::Json => panic!("JSON bind parameter is not supported"),
             _ => Self::null(),
         }
     }
@@ -85,7 +85,7 @@ where
             Ty::Timestamp => Self::from_timestamp(v.as_timestamp()),
             Ty::VarChar => Self::from_varchar(v.as_var_char()),
             Ty::NChar => Self::from_nchar(v.as_nchar()),
-            Ty::Json => todo!(),
+            Ty::Json => panic!("JSON bind parameter is not supported"),
             _ => Self::null(),
         }
     }

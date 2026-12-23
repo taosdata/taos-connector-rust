@@ -203,7 +203,7 @@ impl RawStmt {
                 Some(f) => CStr::from_ptr(f(self.as_ptr()))
                     .to_string_lossy()
                     .to_string(),
-                None => todo!(),
+                None => panic!("taos_stmt_errstr is not available in the loaded native library"),
             }
         }
     }
@@ -248,7 +248,9 @@ impl RawStmt {
         let res = self.ok(unsafe {
             match self.api.taos_stmt_set_tbname {
                 Some(f) => f(self.as_ptr(), name.into_c_str().as_ptr()),
-                None => todo!(),
+                None => {
+                    panic!("taos_stmt_set_tbname is not available in the loaded native library")
+                }
             }
         });
         if !self.is_v3() {
@@ -269,7 +271,9 @@ impl RawStmt {
                         self.tbname.as_deref().unwrap().as_ptr(),
                         tags as _,
                     ),
-                    None => todo!(),
+                    None => panic!(
+                        "taos_stmt_set_tbname_tags is not available in the loaded native library"
+                    ),
                 }
             })
         }
@@ -277,13 +281,13 @@ impl RawStmt {
 
     #[inline]
     pub fn use_result(&mut self) -> RawResult<ResultSet> {
-        unsafe {
-            RawRes::from_ptr(
-                self.c.clone(),
-                (self.api.taos_stmt_use_result)(self.as_ptr()),
-            )
-            .map(ResultSet::new)
+        let ptr = unsafe { (self.api.taos_stmt_use_result)(self.as_ptr()) };
+        if !self.is_v3() {
+            return RawRes::from_ptr(self.c.clone(), ptr).map(ResultSet::new);
         }
+        let raw = unsafe { RawRes::from_ptr_unowned(self.c.clone(), ptr) };
+        let code = raw.errno();
+        raw.with_code(code).map(ResultSet::new)
     }
 
     #[inline]
@@ -291,7 +295,9 @@ impl RawStmt {
         unsafe {
             match self.api.taos_stmt_affected_rows {
                 Some(f) => f(self.as_ptr()),
-                None => todo!(),
+                None => {
+                    panic!("taos_stmt_affected_rows is not available in the loaded native library")
+                }
             }
         }
     }
@@ -313,7 +319,9 @@ impl RawStmt {
     pub fn bind_param_batch(&mut self, bind: &[TaosMultiBind]) -> RawResult<()> {
         match self.api.taos_stmt_bind_param_batch {
             Some(f) => err_or!(self, f(self.as_ptr(), bind.as_ptr())),
-            None => todo!(),
+            None => {
+                panic!("taos_stmt_bind_param_batch is not available in the loaded native library")
+            }
         }
     }
 }

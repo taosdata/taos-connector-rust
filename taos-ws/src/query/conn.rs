@@ -111,16 +111,16 @@ pub fn send_conn_request(
     }
 }
 
-#[derive(Default, Clone)]
-struct MessageCache {
-    next_msg_id: Arc<AtomicU64>,
-    req_to_msg: Arc<scc::HashMap<ReqId, MessageId>>,
-    messages: Arc<scc::HashMap<MessageId, Message>>,
+#[derive(Default)]
+pub(super) struct MessageCache {
+    next_msg_id: AtomicU64,
+    req_to_msg: scc::HashMap<ReqId, MessageId>,
+    messages: scc::HashMap<MessageId, Message>,
 }
 
 impl MessageCache {
-    fn new() -> Self {
-        Self::default()
+    pub(super) fn is_empty(&self) -> bool {
+        self.messages.is_empty()
     }
 
     fn insert(&self, req_id: ReqId, message: Message) {
@@ -155,9 +155,8 @@ pub(super) async fn run(
     query_sender: WsQuerySender,
     message_reader: Receiver<WsMessage>,
     close_token: CancellationToken,
+    cache: Arc<MessageCache>,
 ) {
-    let cache = MessageCache::new();
-
     loop {
         let (ws_stream_tx, ws_stream_rx) = ws_stream.split();
         let (err_tx, mut err_rx) = mpsc::channel(2);
@@ -267,7 +266,7 @@ pub(super) async fn run(
             .await;
             let recovered_stmt2_req_ids = taos.stmt2_req_ids().await;
             stmt2_req_ids.extend(recovered_stmt2_req_ids);
-            cleanup_after_reconnect(query_sender.clone(), cache.clone(), stmt2_req_ids);
+            cleanup_after_reconnect(query_sender.clone(), &cache, stmt2_req_ids);
             if !taos.clone().recover_stmt2().await {
                 taos.set_state(ConnState::Connected);
             }
@@ -280,7 +279,7 @@ async fn send_messages(
     message_reader: Receiver<WsMessage>,
     mut stop_reader: watch::Receiver<bool>,
     err_sender: mpsc::Sender<Error>,
-    cache: MessageCache,
+    cache: Arc<MessageCache>,
 ) {
     tracing::trace!("start sending messages to WebSocket stream");
 
@@ -378,9 +377,6 @@ async fn send_ping_message(ws_stream_sender: &mut WsStreamSender) -> Result<(), 
 
 async fn send_close_message(ws_stream_sender: &mut WsStreamSender) {
     if time::timeout(Duration::from_secs(5), async {
-        if let Err(err) = ws_stream_sender.send(Message::Close(None)).await {
-            tracing::error!("failed to send close message: {err:?}");
-        }
         if let Err(err) = ws_stream_sender.close().await {
             tracing::error!("failed to close WebSocket stream: {err:?}");
         }
@@ -397,7 +393,7 @@ async fn read_messages(
     query_sender: WsQuerySender,
     mut stop_reader: watch::Receiver<bool>,
     err_sender: mpsc::Sender<Error>,
-    cache: MessageCache,
+    cache: Arc<MessageCache>,
 ) {
     tracing::trace!("start reading messages from WebSocket stream");
 
@@ -415,6 +411,11 @@ async fn read_messages(
             }
             res = ws_stream_reader.try_next() => {
                 match res {
+                    Ok(Some(Message::Close(_)) | None) => {
+                        tracing::info!("WebSocket stream closed by peer");
+                        let _ = err_sender.send(WsError::ConnectionClosed.into()).await;
+                        break;
+                    }
                     Ok(Some(message)) => {
                         tokio::select! {
                             biased;
@@ -427,10 +428,6 @@ async fn read_messages(
                                 }
                             }
                         }
-                    }
-                    Ok(None) => {
-                        tracing::info!("WebSocket stream closed by peer");
-                        break;
                     }
                     Err(err) => {
                         tracing::error!("WebSocket reader error: {err:?}");
@@ -454,16 +451,16 @@ async fn read_messages(
 async fn handle_messages(
     mut message_reader: mpsc::Receiver<Message>,
     query_sender: WsQuerySender,
-    cache: MessageCache,
+    cache: Arc<MessageCache>,
 ) {
     while let Some(message) = message_reader.recv().await {
         parse_message(message, query_sender.clone(), cache.clone());
     }
 }
 
-fn parse_message(message: Message, query_sender: WsQuerySender, cache: MessageCache) {
+fn parse_message(message: Message, query_sender: WsQuerySender, cache: Arc<MessageCache>) {
     match message {
-        Message::Text(text) => parse_text_message(text, query_sender, cache),
+        Message::Text(text) => parse_text_message(text, query_sender, &cache),
         Message::Binary(data) => parse_binary_message(data, query_sender, cache),
         Message::Ping(data) => {
             tokio::spawn(async move {
@@ -473,11 +470,7 @@ fn parse_message(message: Message, query_sender: WsQuerySender, cache: MessageCa
                     .await;
             });
         }
-        Message::Close(_) => {
-            // taosAdapter should never send a close frame to the client.
-            // Therefore all close frames should be treated as errors.
-            tracing::warn!("received unexpected close message, this should not happen");
-        }
+        Message::Close(_) => {}
         Message::Pong(_) => tracing::trace!("received pong message, do nothing"),
         Message::Frame(_) => {
             tracing::warn!("received unexpected frame message, do nothing");
@@ -486,7 +479,7 @@ fn parse_message(message: Message, query_sender: WsQuerySender, cache: MessageCa
     }
 }
 
-fn parse_text_message(text: String, query_sender: WsQuerySender, cache: MessageCache) {
+fn parse_text_message(text: String, query_sender: WsQuerySender, cache: &MessageCache) {
     tracing::trace!("received text message, text: {text}");
 
     let resp = match serde_json::from_str::<WsRecv>(&text) {
@@ -519,7 +512,7 @@ fn parse_text_message(text: String, query_sender: WsQuerySender, cache: MessageC
     }
 }
 
-fn parse_binary_message(data: Vec<u8>, query_sender: WsQuerySender, cache: MessageCache) {
+fn parse_binary_message(data: Vec<u8>, query_sender: WsQuerySender, cache: Arc<MessageCache>) {
     tracing::trace!("received binary message, len: {}", data.len());
 
     let is_v3 = query_sender.version_info.is_v3();
@@ -625,7 +618,7 @@ fn cleanup_after_disconnect(query_sender: WsQuerySender) {
 
 fn cleanup_after_reconnect(
     query_sender: WsQuerySender,
-    cache: MessageCache,
+    cache: &MessageCache,
     stmt2_req_ids: Vec<ReqId>,
 ) {
     let mut req_ids = HashSet::new();
@@ -722,6 +715,83 @@ mod tests {
     use crate::{TaosBuilder, WS_PATH};
 
     #[tokio::test]
+    async fn test_validate_pooled_connection_uses_websocket_state() -> anyhow::Result<()> {
+        use crate::query::asyn::ConnState;
+
+        let connections = Arc::new(AtomicUsize::new(0));
+        let disconnect = tokio_util::sync::CancellationToken::new();
+        let routes = warp::path(WS_PATH).and(warp::ws()).map({
+            let connections = connections.clone();
+            let disconnect = disconnect.clone();
+            move |ws: warp::ws::Ws| {
+                let connections = connections.clone();
+                let disconnect = disconnect.clone();
+                ws.on_upgrade(move |mut ws| async move {
+                    if connections.fetch_add(1, Ordering::Relaxed) != 0 {
+                        // Fail the driver's reconnect attempt.
+                        return;
+                    }
+                    loop {
+                        let message = tokio::select! {
+                            _ = disconnect.cancelled() => {
+                                ws.send(Message::close()).await.unwrap();
+                                // Keep TCP open after sending the Close frame.
+                                std::future::pending::<()>().await;
+                                break;
+                            }
+                            message = ws.next() => message,
+                        };
+                        let Some(Ok(message)) = message else { break };
+                        let Ok(text) = message.to_str() else {
+                            continue;
+                        };
+                        let request: Value = serde_json::from_str(text).unwrap();
+                        let action = request["action"].as_str().unwrap();
+                        if !matches!(action, "version" | "conn") {
+                            continue;
+                        }
+                        let response = json!({
+                            "code": 0,
+                            "message": "",
+                            "action": action,
+                            "req_id": request["args"]["req_id"].as_u64().unwrap_or_default(),
+                            "version": "3.0",
+                        });
+                        if ws.send(Message::text(response.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }
+        });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = listener.local_addr()?;
+        let mut servers = tokio::task::JoinSet::new();
+        servers.spawn(warp::serve(routes).incoming(listener).run());
+        let builder = TaosBuilder::from_dsn(format!(
+            "ws://{address}?read_timeout=1&conn_timeout=2&conn_retries=0&retry_backoff_ms=0"
+        ))?;
+
+        let mut conn = builder.build().await?;
+        builder.validate_pooled_connection(&mut conn).await?;
+
+        disconnect.cancel();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while conn.client().state() == ConnState::Connected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let err = builder
+            .validate_pooled_connection(&mut conn)
+            .await
+            .expect_err("the connection should be rejected after reconnect fails");
+        assert_eq!(err.code(), WS_ERROR_NO::CONN_CLOSED.as_code());
+        assert_eq!(connections.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_restore_kept_messages_stops_when_connection_closes() {
         let (message_tx, message_rx) = flume::bounded(1);
         message_tx
@@ -810,7 +880,12 @@ mod tests {
             })
         });
 
-        let (address, server) = warp::serve(routes).bind_ephemeral(([127, 0, 0, 1], 0));
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("failed to bind to address");
+        let address = listener.local_addr().expect("failed to get local address");
+        let server = warp::serve(routes).incoming(listener).run();
         let server_handle = tokio::spawn(server);
 
         let taos = TaosBuilder::from_dsn(format!("ws://{address}"))?
@@ -981,16 +1056,20 @@ mod tests {
         });
 
         let mut first_shutdown = shutdown_rx.clone();
-        let (_, server1) = warp::serve(routes.clone()).bind_with_graceful_shutdown(
-            ([127, 0, 0, 1], 9980),
-            async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 9980)))
+                .await
+                .expect("failed to bind to address");
+        let server1 = warp::serve(routes.clone())
+            .incoming(listener)
+            .graceful(async move {
                 first_shutdown
                     .wait_for(|state| *state >= 1)
                     .await
                     .expect("mock shutdown sender must remain alive");
                 tracing::debug!("server1 shutting down...");
-            },
-        );
+            })
+            .run();
 
         let query_handle: JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
             let taos = TaosBuilder::from_dsn("ws://127.0.0.1:9980")?
@@ -1025,14 +1104,20 @@ mod tests {
             })?;
 
         let mut second_shutdown = shutdown_rx;
-        let (_, server2) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 9980), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 9980)))
+                .await
+                .expect("failed to bind to address");
+        let server2 = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 second_shutdown
                     .wait_for(|state| *state >= 2)
                     .await
                     .expect("mock shutdown sender must remain alive");
                 tracing::debug!("server2 shutting down...");
-            });
+            })
+            .run();
 
         let (query_result, server2_result) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(15), query_handle),
@@ -1110,19 +1195,29 @@ mod tests {
         });
 
         let close = close_rx.clone();
-        let (_, server1) = warp::serve(routes.clone()).bind_with_graceful_shutdown(
-            ([127, 0, 0, 1], 9986),
-            async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 9986)))
+                .await
+                .expect("failed to bind to address");
+        let server1 = warp::serve(routes.clone())
+            .incoming(listener)
+            .graceful(async move {
                 let _ = close.recv_async().await;
                 tracing::debug!("server1 shutting down...");
-            },
-        );
+            })
+            .run();
 
-        let (_, server2) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 9987), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 9987)))
+                .await
+                .expect("failed to bind to address");
+        let server2 = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 let _ = close_rx.recv_async().await;
                 tracing::debug!("server2 shutting down...");
-            });
+            })
+            .run();
 
         tokio::join!(server1, server2);
     }
@@ -1256,10 +1351,16 @@ mod tests {
             });
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let (_, server) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 9984), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 9984)))
+                .await
+                .expect("failed to bind to address");
+        let server = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 let _ = shutdown_rx.await;
-            });
+            })
+            .run();
 
         tokio::spawn(server);
         tokio::time::sleep(Duration::from_millis(100)).await;

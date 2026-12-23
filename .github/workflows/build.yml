@@ -48,7 +48,7 @@ jobs:
         id: setup-rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.90.0
+          toolchain: 1.100.1
           components: clippy, rustfmt
 
       - uses: actions/cache@v4

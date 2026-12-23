@@ -71,19 +71,14 @@ pub struct OffsetInnerArgs {
     pub(crate) vgroup_id: i32,
 }
 
-#[derive(Debug, Deserialize_repr, Serialize_repr, Clone, Copy)]
+#[derive(Default, Debug, Deserialize_repr, Serialize_repr, Clone, Copy)]
 #[repr(i32)]
 pub enum MessageType {
+    #[default]
     Invalid = 0,
     Data = 1,
     Meta = 2,
     MetaData = 3,
-}
-
-impl Default for MessageType {
-    fn default() -> Self {
-        Self::Invalid
-    }
 }
 
 #[serde_as]

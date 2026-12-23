@@ -425,7 +425,7 @@ impl RawBlock {
 
                     data_lengths[i] = *length * rows as u32;
                 }
-                _ => todo!(),
+                ty => panic!("raw block v2 does not support column type {ty}"),
             }
         }
 
@@ -903,7 +903,7 @@ impl RawBlock {
     }
 
     pub fn write<W: std::io::Write>(&self, _wtr: W) -> std::io::Result<usize> {
-        todo!()
+        panic!("RawBlock::write is not implemented")
     }
 
     fn layout(&self) -> Layout {

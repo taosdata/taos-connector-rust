@@ -93,7 +93,7 @@ impl NullBits {
         let bytes_len = null_bits_len(len);
         let inner = std::alloc::alloc(Layout::from_size_align_unchecked(bytes_len, 1));
         inner.write_bytes(0, bytes_len);
-        let bytes: Box<[u8]> = Box::from_raw(std::slice::from_raw_parts_mut(inner, bytes_len));
+        let bytes: Box<[u8]> = Box::from_raw(std::ptr::slice_from_raw_parts_mut(inner, bytes_len));
         let nulls = NullBits(bytes.into());
         for i in 0..len {
             if self.is_null_unchecked(i + range.start) {

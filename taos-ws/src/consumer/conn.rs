@@ -87,13 +87,14 @@ pub(super) async fn run(
     mut ws_stream: WsStream,
     tmq_sender: WsTmqSender,
     poll_res_sender: flume::Sender<RawResult<TmqRecvData>>,
-    message_reader: flume::Receiver<WsMessage>,
+    message_reader: mpsc::Receiver<WsMessage>,
     mut close_reader: watch::Receiver<bool>,
     tmq_conf: TmqInit,
     topics: Arc<RwLock<Vec<String>>>,
     support_fetch_raw: Arc<AtomicBool>,
 ) {
     let cache = MessageCache::new();
+    let message_reader = Arc::new(Mutex::new(message_reader));
 
     loop {
         let (ws_stream_tx, ws_stream_rx) = ws_stream.split();
@@ -152,7 +153,11 @@ pub(super) async fn run(
 
         tracing::warn!("WebSocket disconnected, starting to reconnect");
 
-        let res = if cache.message().await.is_some() {
+        // A reconnect always starts from a fresh WebSocket session, so the
+        // server-side subscription has to be re-established even when no poll
+        // was in flight at disconnect time. The cached poll, if any, is
+        // replayed by `send_messages` after the new subscription is ready.
+        let res = if !topics.read().await.is_empty() {
             let cb = send_subscribe_request(
                 builder.build_conn_request(),
                 tmq_conf.clone(),
@@ -184,12 +189,13 @@ pub(super) async fn run(
 
 async fn send_messages(
     mut ws_stream_sender: WsStreamSender,
-    message_reader: flume::Receiver<WsMessage>,
+    message_reader: Arc<Mutex<mpsc::Receiver<WsMessage>>>,
     mut close_reader: watch::Receiver<bool>,
     err_sender: mpsc::Sender<WsTmqError>,
     cache: MessageCache,
 ) {
     tracing::trace!("start sending messages to WebSocket stream");
+    let mut message_reader = message_reader.lock().await;
 
     if let Some(message) = cache.message().await {
         if let Err(err) = ws_stream_sender.send(message).await {
@@ -214,9 +220,9 @@ async fn send_messages(
                 send_close_message(&mut ws_stream_sender).await;
                 break;
             }
-            message = message_reader.recv_async() => {
+            message = message_reader.recv() => {
                 match message {
-                    Ok(message) => {
+                    Some(message) => {
                         let req_id = message.req_id();
                         let should_cache = message.should_cache();
                         let message = message.into_message();
@@ -229,8 +235,8 @@ async fn send_messages(
                             break;
                         }
                     }
-                    Err(err) => {
-                        tracing::error!("failed to receive message from channel: {err}");
+                    None => {
+                        tracing::error!("TMQ command channel closed");
                         let _ = err_sender.send(WsTmqError::ChannelClosedError).await;
                         break;
                     }
@@ -389,7 +395,7 @@ async fn parse_message(
             tokio::spawn(async move {
                 let _ = tmq_sender
                     .sender
-                    .send_async(WsMessage::Raw(Message::Pong(data)))
+                    .send(WsMessage::Raw(Message::Pong(data)))
                     .await;
             });
         }
@@ -455,12 +461,7 @@ async fn parse_text_message(
             // instead of destroying it. The queue is unbounded, so this send
             // never blocks the connection's serial message loop.
             //
-            // The response's req_id is intentionally not matched to a waiter:
-            // responses are FIFO-matched to requests. This relies on two
-            // premises: the consumer issues poll requests serially (at most
-            // one in flight, gated by `Consumer::poll_outstanding`; only the
-            // 60s resend path may briefly have two), and taosAdapter answers
-            // requests on a single connection in order.
+            // The consumer keeps one poll in flight across caller timeouts.
             tracing::trace!("poll end, push response into queue: {data:?}");
             if let Err(err) = poll_res_sender.send_async(ok.map(|_| data)).await {
                 tracing::error!("poll response queue closed, break the connection, err: {err:?}");
@@ -1014,16 +1015,20 @@ mod tests {
         });
 
         let mut first_shutdown = shutdown_rx.clone();
-        let (_, server1) = warp::serve(routes.clone()).bind_with_graceful_shutdown(
-            ([127, 0, 0, 1], 9988),
-            async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 9988)))
+                .await
+                .expect("failed to bind to address");
+        let server1 = warp::serve(routes.clone())
+            .incoming(listener)
+            .graceful(async move {
                 first_shutdown
                     .wait_for(|state| *state >= 1)
                     .await
                     .expect("mock shutdown sender must remain alive");
                 tracing::debug!("server1 shutting down...");
-            },
-        );
+            })
+            .run();
 
         let poll_handle: JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
             let tmq = TmqBuilder::from_dsn("ws://127.0.0.1:9988?group.id=10")?;
@@ -1046,14 +1051,20 @@ mod tests {
             })?;
 
         let mut second_shutdown = shutdown_rx;
-        let (_, server2) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 9988), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 9988)))
+                .await
+                .expect("failed to bind to address");
+        let server2 = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 second_shutdown
                     .wait_for(|state| *state >= 2)
                     .await
                     .expect("mock shutdown sender must remain alive");
                 tracing::debug!("server2 shutting down...");
-            });
+            })
+            .run();
 
         let (poll_result, server2_result) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(15), poll_handle),
@@ -1168,26 +1179,36 @@ mod tests {
         });
 
         let mut first_shutdown = shutdown_rx.clone();
-        let (_, server1) = warp::serve(routes.clone()).bind_with_graceful_shutdown(
-            ([127, 0, 0, 1], 9984),
-            async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 9984)))
+                .await
+                .expect("failed to bind to address");
+        let server1 = warp::serve(routes.clone())
+            .incoming(listener)
+            .graceful(async move {
                 first_shutdown
                     .wait_for(|state| *state >= 1)
                     .await
                     .expect("mock shutdown sender must remain alive");
                 tracing::debug!("server1 shutting down...");
-            },
-        );
+            })
+            .run();
 
         let mut second_shutdown = shutdown_rx;
-        let (_, server2) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 9985), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 9985)))
+                .await
+                .expect("failed to bind to address");
+        let server2 = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 second_shutdown
                     .wait_for(|state| *state >= 2)
                     .await
                     .expect("mock shutdown sender must remain alive");
                 tracing::debug!("server2 shutting down...");
-            });
+            })
+            .run();
 
         let poll_handle: JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
             let tmq = TmqBuilder::from_dsn("ws://127.0.0.1:9984,127.0.0.1:9985?group.id=10")?;

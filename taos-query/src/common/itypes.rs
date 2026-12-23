@@ -141,27 +141,27 @@ pub trait IsValue: Sized + Clone {
 
     fn as_timestamp(&self) -> i64 {
         debug_assert!(Self::TY == Ty::Timestamp);
-        unimplemented!()
+        panic!("as_timestamp is only implemented for timestamp types")
     }
 
     fn as_var_char(&self) -> &str {
         debug_assert!(Self::TY == Ty::VarChar);
-        unimplemented!()
+        panic!("as_var_char is only implemented for varchar types")
     }
 
     fn as_nchar(&self) -> &str {
         debug_assert!(Self::TY == Ty::NChar);
-        unimplemented!()
+        panic!("as_nchar is only implemented for nchar types")
     }
 
     fn as_medium_blob(&self) -> &[u8] {
         debug_assert!(Self::TY == Ty::MediumBlob);
-        unimplemented!()
+        panic!("as_medium_blob is only implemented for medium blob types")
     }
 
     fn as_blob(&self) -> &[u8] {
         debug_assert!(Self::TY == Ty::Blob);
-        unimplemented!()
+        panic!("as_blob is only implemented for blob types")
     }
 }
 
@@ -381,7 +381,9 @@ impl IValue for ITimestamp {
     type Inner = i64;
 
     fn into_value(self) -> Value {
-        todo!()
+        panic!(
+            "into_value is not implemented for ITimestamp because the timestamp precision is unknown"
+        )
     }
 
     fn into_inner(self) -> Self::Inner {
