@@ -21,6 +21,8 @@
 // SOFTWARE.
 
 use std::error::Error;
+use std::ffi::OsStr;
+use std::io;
 use std::path::Path;
 use std::{env, fs};
 
@@ -47,11 +49,7 @@ fn write_header(header: &str, dir: &str, cfg: &str) -> Result<(), Box<dyn Error>
     let crate_dir = env::var("CARGO_MANIFEST_DIR")?;
     let out_dir = env::var("OUT_DIR")?;
 
-    let target_path = Path::new(&out_dir)
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .unwrap();
+    let target_path = get_profile_dir(Path::new(&out_dir))?;
 
     let bindings = target_path.join(header);
     let src_path = Path::new(&crate_dir).join("src");
@@ -68,6 +66,22 @@ fn write_header(header: &str, dir: &str, cfg: &str) -> Result<(), Box<dyn Error>
         .write_to_file(bindings);
 
     Ok(())
+}
+
+fn get_profile_dir(out_dir: &Path) -> io::Result<&Path> {
+    out_dir
+        .ancestors()
+        .find(|ancestor| ancestor.file_name() == Some(OsStr::new("build")))
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Cargo build directory not found in OUT_DIR: {}",
+                    out_dir.display()
+                ),
+            )
+        })
 }
 
 fn exclude_extern_c_fns(path: &Path, exclude_path: &Path) -> Result<Vec<String>, Box<dyn Error>> {

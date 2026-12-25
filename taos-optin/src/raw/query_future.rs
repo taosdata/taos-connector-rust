@@ -88,7 +88,7 @@ impl Future for QueryFuture<'_> {
             let d = state.time.elapsed();
             tracing::trace!(
                 "Waken {:?} after callback received",
-                d - state.callback_cost.unwrap()
+                d.checked_sub(state.callback_cost.unwrap()).unwrap()
             );
             Poll::Ready(result)
         } else {

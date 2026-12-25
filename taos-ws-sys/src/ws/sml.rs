@@ -492,7 +492,7 @@ impl ResultSetOperations for SchemalessResultSet {
     }
 
     fn tmq_get_offset(&self) -> Offset {
-        todo!()
+        panic!("schemaless result set does not have a TMQ offset")
     }
 
     fn precision(&self) -> Precision {
@@ -530,7 +530,7 @@ impl ResultSetOperations for SchemalessResultSet {
     }
 
     unsafe fn fetch_block(&mut self, rows: *mut TAOS_ROW, num: *mut c_int) -> Result<(), Error> {
-        todo!()
+        panic!("schemaless result set does not support fetch block")
     }
 
     unsafe fn fetch_row(&mut self) -> Result<TAOS_ROW, Error> {

@@ -31,7 +31,7 @@ use anyhow::Context;
 use once_cell::sync::OnceCell;
 use raw::{ApiEntry, BlockState, RawRes, RawTaos};
 use taos_query::prelude::{Field, Precision, RawBlock, RawMeta, RawResult};
-use taos_query::util::Edition;
+use taos_query::util::{Edition, ShowGrants};
 use taos_query::RawError;
 use tokio::sync::oneshot;
 use tokio::{select, task, time};
@@ -580,14 +580,10 @@ impl taos_query::TBuilder for TaosBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> =
-                Queryable::query_one(taos, "show grants");
+            let grant: RawResult<Option<ShowGrants>> = Queryable::query_one(taos, "show grants");
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    expired.trim() == "false" || expired.trim() == "unlimited",
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 warn!("Can't check enterprise edition with either \"show cluster\" or \"show grants\"");
                 Edition::new("unknown", true)
@@ -607,14 +603,10 @@ impl taos_query::TBuilder for TaosBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> =
-                Queryable::query_one(taos, "show grants");
+            let grant: RawResult<Option<ShowGrants>> = Queryable::query_one(taos, "show grants");
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    !(expired.trim() == "false" || expired.trim() == "unlimited"),
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 warn!("Can't check enterprise edition with either \"show cluster\" or \"show grants\"");
                 Edition::new("unknown", true)
@@ -747,18 +739,15 @@ impl taos_query::AsyncTBuilder for TaosBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> = time::timeout(
+            let grant: RawResult<Option<ShowGrants>> = time::timeout(
                 Duration::from_secs(60),
                 AsyncQueryable::query_one(taos, "show grants"),
             )
             .await
             .context("Check legacy grants timeout")?;
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    expired.trim() == "false" || expired.trim() == "unlimited",
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 warn!("Can't check enterprise edition with either \"show cluster\" or \"show grants\"");
                 Edition::new("unknown", true)
@@ -785,18 +774,15 @@ impl taos_query::AsyncTBuilder for TaosBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> = time::timeout(
+            let grant: RawResult<Option<ShowGrants>> = time::timeout(
                 Duration::from_secs(60),
                 AsyncQueryable::query_one(taos, "show grants"),
             )
             .await
             .context("Check legacy grants timeout")?;
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    !(expired.trim() == "false" || expired.trim() == "unlimited"),
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 warn!("Can't check enterprise edition with either \"show cluster\" or \"show grants\"");
                 Edition::new("unknown", true)

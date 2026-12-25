@@ -33,7 +33,7 @@ use taos_query::tmq::{
     AsAsyncConsumer, AsConsumer, Assignment, AsyncOnSync, IsAsyncData, IsData, IsMeta, IsOffset,
     MessageSet, Timeout, Timing, VGroupId,
 };
-use taos_query::util::Edition;
+use taos_query::util::{Edition, ShowGrants};
 use taos_query::{Dsn, IntoDsn, RawBlock};
 use tokio::{self, time};
 use tracing::instrument;
@@ -162,14 +162,10 @@ impl taos_query::TBuilder for TmqBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> =
-                Queryable::query_one(taos, "show grants");
+            let grant: RawResult<Option<ShowGrants>> = Queryable::query_one(taos, "show grants");
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    expired.trim() == "false" || expired.trim() == "unlimited",
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 tracing::warn!("Can't check enterprise edition with either \"show cluster\" or \"show grants\"");
                 Edition::new("unknown", true)
@@ -239,18 +235,15 @@ impl taos_query::AsyncTBuilder for TmqBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> = time::timeout(
+            let grant: RawResult<Option<ShowGrants>> = time::timeout(
                 Duration::from_secs(60),
                 AsyncQueryable::query_one(taos, "show grants"),
             )
             .await
             .context("Check legacy grants timeout")?;
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    expired.trim() == "false" || expired.trim() == "unlimited",
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 tracing::warn!("Can't check enterprise edition with either \"show cluster\" or \"show grants\"");
                 Edition::new("unknown", true)
@@ -300,12 +293,12 @@ impl IsOffset for Offset {
 
     #[doc(hidden)]
     fn offset(&self) -> taos_query::tmq::Offset {
-        todo!()
+        panic!("message offset is not available in the native TMQ consumer")
     }
 
     #[doc(hidden)]
     fn timing(&self) -> Timing {
-        todo!()
+        panic!("message timing is not available in the native TMQ consumer")
     }
 }
 
@@ -471,7 +464,7 @@ impl AsConsumer for Consumer {
 
     #[doc(hidden)]
     fn commit_all(&self) -> RawResult<()> {
-        todo!()
+        panic!("commit_all is not supported by the native TMQ consumer")
     }
 
     fn commit_offset(&self, topic_name: &str, vgroup_id: VGroupId, offset: i64) -> RawResult<()> {
@@ -658,7 +651,7 @@ impl AsAsyncConsumer for Consumer {
 
     #[doc(hidden)]
     async fn commit_all(&self) -> RawResult<()> {
-        todo!()
+        panic!("commit_all is not supported by the native TMQ consumer")
     }
 
     async fn commit_offset(

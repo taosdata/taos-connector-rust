@@ -84,7 +84,7 @@ impl<'de> serde::de::EnumAccess<'de> for EnumTimestampDeserializer<'_> {
                 .expect(""),
                 VariantTimestampDeserializer { value: *v },
             )),
-            _ => todo!(),
+            v => panic!("expect timestamp value, but got {}", v.ty()),
         }
     }
 }
@@ -154,7 +154,7 @@ impl<'de, 'v: 'de> de::VariantAccess<'de> for EnumValueDeserializer<'v> {
     where
         V: Visitor<'de>,
     {
-        todo!()
+        panic!("tuple variant is not supported for Value")
     }
 
     fn struct_variant<V>(
@@ -165,7 +165,7 @@ impl<'de, 'v: 'de> de::VariantAccess<'de> for EnumValueDeserializer<'v> {
     where
         V: Visitor<'de>,
     {
-        todo!()
+        panic!("struct variant is not supported for Value")
     }
 }
 

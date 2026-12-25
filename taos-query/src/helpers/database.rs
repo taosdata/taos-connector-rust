@@ -137,7 +137,7 @@ impl FromStr for DatabaseProperties {
             )(s)
         }
 
-        let s = parse_name(s).map(|s| s.0).unwrap_or(s);
+        let s = parse_name(s).map_or(s, |s| s.0);
 
         fn parse_props(s: &str) -> IResult<&str, Vec<(&str, &str)>> {
             many0(separated_pair(

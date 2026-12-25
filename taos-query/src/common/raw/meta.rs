@@ -520,7 +520,9 @@ impl Display for MetaAlter {
                 self.table_name,
                 self.field.sql_repr(),
             )),
-            AlterType::ModifyTableOption => todo!(),
+            AlterType::ModifyTableOption => {
+                panic!("display for ModifyTableOption alter type is not supported")
+            }
             AlterType::RenameColumn => f.write_fmt(format_args!(
                 "ALTER TABLE `{}` RENAME COLUMN `{}` `{}`",
                 self.table_name,

@@ -459,7 +459,7 @@ impl ColumnView {
             Ty::Blob => ColumnView::Blob(IsColumnView::from_borrowed_value_iter(
                 self.iter().chain(rhs),
             )),
-            Ty::MediumBlob => todo!(),
+            Ty::MediumBlob => panic!("medium blob column view is not supported"),
             Ty::Geometry => ColumnView::Geometry(IsColumnView::from_borrowed_value_iter(
                 self.iter().chain(rhs),
             )),
@@ -499,8 +499,12 @@ impl ColumnView {
             (ColumnView::VarChar(a), ColumnView::VarChar(b)) => ColumnView::VarChar(a.concat(b)),
             (ColumnView::NChar(a), ColumnView::NChar(b)) => ColumnView::NChar(a.concat(b)),
             (ColumnView::Json(a), ColumnView::Json(b)) => ColumnView::Json(a.concat(b)),
-            (ColumnView::VarBinary(_a), ColumnView::VarBinary(_b)) => todo!(),
-            (ColumnView::Geometry(_a), ColumnView::Geometry(_b)) => todo!(),
+            (ColumnView::VarBinary(_a), ColumnView::VarBinary(_b)) => {
+                panic!("strict concat for varbinary column views is not supported")
+            }
+            (ColumnView::Geometry(_a), ColumnView::Geometry(_b)) => {
+                panic!("strict concat for geometry column views is not supported")
+            }
             _ => panic!("strict concat needs same schema: {self:?}, {rhs:?}"),
         }
     }
@@ -532,7 +536,7 @@ impl ColumnView {
             Ty::Decimal | Ty::Decimal64 => {
                 unimplemented!("Unable to determine the values for precision and scale")
             }
-            _ => todo!(),
+            ty => panic!("null column view is not supported for type {ty}"),
         }
     }
 
@@ -694,7 +698,7 @@ impl ColumnView {
             ColumnView::Json(view) => view.slice(range).map(ColumnView::Json),
             ColumnView::Decimal(view) => view.slice(range).map(ColumnView::Decimal),
             ColumnView::Decimal64(view) => view.slice(range).map(ColumnView::Decimal64),
-            _ => todo!(),
+            v => panic!("slice is not supported for {} columns", v.as_ty()),
         }
     }
 
@@ -1404,7 +1408,7 @@ impl ColumnView {
                 };
                 Ok(view)
             }
-            _ => todo!(),
+            _ => panic!("cast from {l_ty} to {ty} is not supported"),
         }
     }
 
@@ -1503,7 +1507,7 @@ impl ColumnView {
                     scale,
                 ))
             }
-            _ => todo!(),
+            _ => panic!("cast with origin type from {l_ty} to {ty} is not supported"),
         }
     }
 
@@ -1691,7 +1695,7 @@ impl From<Value> for ColumnView {
             Value::USmallInt(v) => vec![v].into(),
             Value::UInt(v) => vec![v].into(),
             Value::UBigInt(v) => vec![v].into(),
-            _ => todo!(),
+            v => panic!("cannot convert a value of type {} to a column view", v.ty()),
         }
     }
 }

@@ -114,7 +114,8 @@ impl Offsets {
             offset1.take();
         }
 
-        let bytes: Box<[u8]> = Box::from_raw(std::slice::from_raw_parts_mut(ptr, len * ITEM_SIZE));
+        let bytes: Box<[u8]> =
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len * ITEM_SIZE));
 
         (
             Self(bytes.into()),

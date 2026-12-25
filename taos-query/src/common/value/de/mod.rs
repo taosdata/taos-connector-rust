@@ -139,7 +139,7 @@ impl<'de> de::VariantAccess<'de> for VariantTimestampDeserializer {
     where
         V: de::Visitor<'de>,
     {
-        todo!()
+        panic!("tuple variant is not supported for Timestamp")
     }
 
     fn struct_variant<V>(
@@ -150,7 +150,7 @@ impl<'de> de::VariantAccess<'de> for VariantTimestampDeserializer {
     where
         V: de::Visitor<'de>,
     {
-        todo!()
+        panic!("struct variant is not supported for Timestamp")
     }
 }
 

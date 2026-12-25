@@ -124,11 +124,11 @@ impl taos_query::TBuilder for TmqBuilder {
     }
 
     fn server_version(&self) -> RawResult<&str> {
-        todo!()
+        panic!("server_version is not available from the TMQ builder")
     }
 
     fn is_enterprise_edition(&self) -> RawResult<bool> {
-        todo!()
+        panic!("enterprise edition status is not available from the TMQ builder")
     }
 
     fn get_edition(&self) -> RawResult<taos_query::util::Edition> {

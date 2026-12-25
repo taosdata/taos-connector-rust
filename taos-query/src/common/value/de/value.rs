@@ -82,7 +82,7 @@ impl<'de> serde::de::EnumAccess<'de> for EnumTimestampDeserializer {
                 .expect(""),
                 VariantTimestampDeserializer { value: v },
             )),
-            _ => todo!(),
+            v => panic!("expect timestamp value, but got {}", v.ty()),
         }
     }
 }
@@ -153,7 +153,7 @@ impl<'de> de::VariantAccess<'de> for EnumValueDeserializer {
     where
         V: Visitor<'de>,
     {
-        todo!()
+        panic!("tuple variant is not supported for Value")
     }
 
     fn struct_variant<V>(
@@ -164,7 +164,7 @@ impl<'de> de::VariantAccess<'de> for EnumValueDeserializer {
     where
         V: Visitor<'de>,
     {
-        todo!()
+        panic!("struct variant is not supported for Value")
     }
 }
 
@@ -317,7 +317,10 @@ impl<'de> serde::de::Deserializer<'de> for Value {
                 .map_err(<Self::Error as de::Error>::custom),
             Timestamp(v) => _v_!(v.as_raw_i64()),
             v @ (Decimal(_) | Decimal64(_)) => visitor.visit_newtype_struct(v),
-            _ => todo!(),
+            v => panic!(
+                "newtype struct deserialization is not supported for {} value",
+                v.ty()
+            ),
         }
     }
 
@@ -349,7 +352,10 @@ impl<'de> serde::de::Deserializer<'de> for Value {
             Blob(v) | MediumBlob(v) | VarBinary(v) | Geometry(v) => {
                 v.into_deserializer().deserialize_seq(visitor)
             }
-            _ => todo!(),
+            v => panic!(
+                "sequence deserialization is not supported for {} value",
+                v.ty()
+            ),
         }
     }
 

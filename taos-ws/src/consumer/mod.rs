@@ -38,7 +38,9 @@ use taos_query::tmq::{
     AsAsyncConsumer, AsConsumer, Assignment, IsAsyncData, IsAsyncMeta, IsData, IsOffset,
     MessageSet, SyncOnAsync, Timeout, VGroupId,
 };
-use taos_query::util::{generate_req_id, AsyncInlinable, CleanUp, Edition, InlinableRead};
+use taos_query::util::{
+    generate_req_id, AsyncInlinable, CleanUp, Edition, InlinableRead, ShowGrants,
+};
 use taos_query::{DeError, DsnError, IntoDsn, RawBlock, RawResult, TBuilder};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
@@ -53,12 +55,24 @@ use crate::{EndpointType, TaosBuilder};
 mod conn;
 mod messages;
 
-type WsSender = flume::Sender<WsMessage>;
+type WsSender = mpsc::Sender<WsMessage>;
 type WsTmqAgent = Arc<HashMap<ReqId, mpsc::Sender<RawResult<TmqRecvData>>>>;
 
 /// Error produced when the shared poll-response queue is closed, i.e. the
 /// connection task is gone and no poll response can ever arrive.
 const POLL_RES_QUEUE_CLOSED: &str = "tmq poll response channel closed";
+
+/// Minimum budget for starting another poll. When a finite caller deadline
+/// has less time left, the queue is checked once and the call returns instead
+/// of sending a tiny poll request.
+const MIN_POLL_BUDGET: Duration = Duration::from_millis(50);
+const MAX_POLL_SLICE: Duration = Duration::from_secs(60);
+
+/// Reserve a fraction of each poll slice for the response to arrive before
+/// the stall deadline and the caller deadline.
+fn poll_response_margin(slice: Duration) -> Duration {
+    (slice / 10).max(Duration::from_millis(1)).min(slice / 2)
+}
 
 #[derive(Debug, Clone)]
 struct WsTmqSender {
@@ -87,11 +101,11 @@ impl WsTmqSender {
 
         tokio::time::timeout(
             Duration::from_secs(5),
-            self.sender.send_async(WsMessage::Command(message)),
+            self.sender.send(WsMessage::Command(message)),
         )
         .await
         .map_err(WsTmqError::from)?
-        .map_err(WsTmqError::from)?;
+        .map_err(|_| WsTmqError::ChannelClosedError)?;
 
         tracing::trace!("tmq send_recv, message sent, waiting for response, req_id: 0x{req_id:x}");
 
@@ -102,24 +116,13 @@ impl WsTmqSender {
         data
     }
 
-    /// Enqueue a command without registering a per-request response waiter.
-    ///
-    /// Used for `Poll` requests only: poll responses are pushed into the
-    /// shared poll-response queue by the connection task, never into a
-    /// per-request channel, so a response can never be destroyed by a
-    /// cancelled wait.
-    async fn send(&self, message: TmqSend) -> RawResult<()> {
-        tracing::trace!("tmq send, sending message: {message:?}");
-
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            self.sender.send_async(WsMessage::Command(message)),
+    async fn reserve(&self) -> RawResult<mpsc::Permit<'_, WsMessage>> {
+        Ok(
+            tokio::time::timeout(Duration::from_secs(5), self.sender.reserve())
+                .await
+                .map_err(WsTmqError::from)?
+                .map_err(|_| WsTmqError::ChannelClosedError)?,
         )
-        .await
-        .map_err(WsTmqError::from)?
-        .map_err(WsTmqError::from)?;
-
-        Ok(())
     }
 }
 
@@ -128,6 +131,7 @@ pub struct TmqBuilder {
     info: TaosBuilder,
     conf: TmqInit,
     timeout: Timeout,
+    poll_stall_timeout: Duration,
     server_version: std::sync::OnceLock<String>,
 }
 
@@ -139,6 +143,7 @@ impl TBuilder for TmqBuilder {
             "token",
             "adapter_ha",
             "timeout",
+            "poll.stall.timeout",
             "group.id",
             "client.id",
             "auto.offset.reset",
@@ -179,7 +184,7 @@ impl TBuilder for TmqBuilder {
     }
 
     fn is_enterprise_edition(&self) -> RawResult<bool> {
-        todo!()
+        panic!("enterprise edition status is not available from the WebSocket TMQ builder")
     }
 
     fn get_edition(&self) -> RawResult<taos_query::util::Edition> {
@@ -202,14 +207,10 @@ impl TBuilder for TmqBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> =
-                Queryable::query_one(&taos, "show grants");
+            let grant: RawResult<Option<ShowGrants>> = Queryable::query_one(&taos, "show grants");
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    expired.trim() == "false" || expired.trim() == "unlimited",
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 tracing::warn!("Can't check enterprise edition with either \"show cluster\" or \"show grants\"");
                 Edition::new("unknown", true)
@@ -293,14 +294,11 @@ impl taos_query::AsyncTBuilder for TmqBuilder {
         let edition = if let Ok(Some((edition, expired))) = grant {
             Edition::new(edition, expired)
         } else {
-            let grant: RawResult<Option<(String, (), String)>> =
+            let grant: RawResult<Option<ShowGrants>> =
                 AsyncQueryable::query_one(&taos, "show grants").await;
 
-            if let Ok(Some((edition, _, expired))) = grant {
-                Edition::new(
-                    edition.trim(),
-                    expired.trim() == "false" || expired.trim() == "unlimited",
-                )
+            if let Ok(Some(grants)) = grant {
+                Edition::from(grants)
             } else {
                 tracing::warn!("Can't check enterprise edition with either \"show cluster\" or \"show grants\"");
                 Edition::new("unknown", true)
@@ -402,7 +400,7 @@ impl WsMessageBase {
             }
             return Ok(Some(raw));
         }
-        todo!()
+        unreachable!("unexpected response type for TMQ fetch block")
     }
 
     async fn fetch_json_meta(&self) -> RawResult<JsonMeta> {
@@ -508,6 +506,15 @@ impl WsMessageSet {
     }
 }
 
+#[inline]
+fn now_millis() -> u64 {
+    // Use a monotonic clock: NTP steps or manual clock changes must not delay
+    // (or prematurely trigger) poll-stall detection.
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    // Start at 1 so 0 can mean "unset" even during the first millisecond.
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
 impl Consumer {
     /// Poll the next message, waiting at most `timeout`.
     ///
@@ -522,93 +529,186 @@ impl Consumer {
         timeout: Duration,
     ) -> RawResult<Option<(Offset, MessageSet<Meta, Data>)>> {
         tracing::trace!("poll_timeout: {timeout:?}");
-        // `tokio::time::timeout` polls the inner future first, so a response
-        // that is already available is preferred even at the deadline.
-        match tokio::time::timeout(timeout, self.poll(timeout)).await {
-            Err(_) => {
+        // Maintain the caller's total deadline while bounding each native poll
+        // by both the maximum slice and the stall timeout.
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
+        // Keep the final budget small for short timeouts instead of stopping
+        // most of the way through them.
+        let final_budget = MIN_POLL_BUDGET.min(timeout / 10);
+        let mut polled = false;
+        loop {
+            let now = tokio::time::Instant::now();
+            let remaining = deadline.map(|deadline| deadline.saturating_duration_since(now));
+            let exhausted = match remaining {
+                Some(remaining) if polled && final_budget >= Duration::from_millis(1) => {
+                    remaining.saturating_sub(final_budget).as_millis() == 0
+                }
+                Some(remaining) if polled => remaining <= final_budget,
+                Some(remaining) => remaining.is_zero() && !timeout.is_zero(),
+                None => false,
+            };
+            if exhausted {
+                // A response may have arrived while the deadline was expiring;
+                // deliver it before reporting a timeout.
+                if let Some(res) = self.take_queued_response() {
+                    return Ok(self.parse_data(res?));
+                }
                 tracing::trace!("poll_timeout: timed out");
-                Ok(None)
+                return Ok(None);
             }
-            Ok(res) => res,
+            let slice = match remaining {
+                Some(remaining) => remaining.min(self.poll_wait_slice()),
+                None => self.poll_wait_slice(),
+            };
+            // `tokio::time::timeout` polls the inner future first, so a
+            // response that is already available is preferred even at the
+            // deadline.
+            match tokio::time::timeout(slice, self.poll(slice)).await {
+                Err(_) => {
+                    polled = true;
+                }
+                Ok(res) => {
+                    polled = true;
+                    if let Some(message) = res? {
+                        return Ok(Some(message));
+                    }
+                }
+            }
         }
     }
 
+    fn poll_wait_slice(&self) -> Duration {
+        self.poll_stall_timeout.min(MAX_POLL_SLICE)
+    }
+
     async fn poll(&self, timeout: Duration) -> RawResult<Option<(Offset, MessageSet<Meta, Data>)>> {
-        #[inline(always)]
-        fn now() -> u64 {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64
-        }
-
-        self.auto_commit().await;
-
         // Take a queued poll response first: it may answer a previous poll
         // request whose response arrived after that poll had timed out.
-        if let Ok(res) = self.poll_res_reader.try_recv() {
-            // The CONN_CLOSED sentinel is queued by terminal cleanup without
-            // a matching request; only a real poll response implies an
-            // outstanding one.
-            let expect_outstanding =
-                !matches!(&res, Err(err) if err.code() == WS_ERROR_NO::CONN_CLOSED.as_code());
-            self.dec_poll_outstanding(expect_outstanding);
-            tracing::trace!("poll response from queue: {res:?}");
+        if let Some(res) = self.take_queued_response() {
             return Ok(self.parse_data(res?));
         }
 
-        if self.poll_outstanding.load(Ordering::Relaxed) > 0 {
-            if now() - self.last_poll_time.load(Ordering::Relaxed) < 60 * 1000 {
-                // A poll request is still in flight; wait for its response
-                // instead of piling up more requests. The wait itself is
-                // bounded by the caller's timeout in `poll_timeout`.
-                tracing::trace!("poll request in flight, waiting for its response");
-                let res = self
-                    .poll_res_reader
-                    .recv_async()
-                    .await
-                    .map_err(|_| RawError::from_string(POLL_RES_QUEUE_CLOSED))?;
-                self.dec_poll_outstanding(true);
-                tracing::trace!("poll in-flight response: {res:?}");
-                return Ok(self.parse_data(res?));
-            }
-
-            tracing::warn!(
-                "poll data lost: no poll response for over 60 seconds, possible data loss"
-            );
+        let start = tokio::time::Instant::now();
+        if self.poll_outstanding.load(Ordering::Relaxed) == 0 {
+            self.auto_commit().await;
+            let permit = self.sender.reserve().await?;
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let blocking = remaining.saturating_sub(poll_response_margin(remaining));
+            let req = TmqSend::Poll {
+                req_id: self.sender.req_id(),
+                blocking_time: blocking.as_millis().min(i64::MAX as u128) as i64,
+                message_id: self.message_id.load(Ordering::Relaxed),
+            };
+            tracing::trace!("tmq send, sending message: {req:?}");
+            // Count the request only once it can be enqueued without waiting.
+            self.poll_outstanding.fetch_add(1, Ordering::Relaxed);
+            self.poll_stall_started_at
+                .store(now_millis(), Ordering::Relaxed);
+            permit.send(WsMessage::Command(req));
         }
 
-        self.last_poll_time.store(now(), Ordering::Relaxed);
-
-        let req = TmqSend::Poll {
-            req_id: self.sender.req_id(),
-            blocking_time: (timeout.as_millis() / 2) as _,
-            message_id: self.message_id.load(Ordering::Relaxed),
-        };
-
-        let now = tokio::time::Instant::now();
-        // Count the request before it goes on the wire: a concurrent
-        // `commit_all` must never observe an in-flight poll with a zero
-        // outstanding count.
-        self.poll_outstanding.fetch_add(1, Ordering::Relaxed);
-        if let Err(err) = self.sender.send(req).await {
-            self.dec_poll_outstanding(true);
-            return Err(err);
-        }
-
-        let res = self
-            .poll_res_reader
-            .recv_async()
-            .await
-            .map_err(|_| RawError::from_string(POLL_RES_QUEUE_CLOSED))?;
+        let res = self.wait_poll_response().await?;
         self.dec_poll_outstanding(true);
         tracing::trace!(
             "poll received response: {res:?}, elapsed: {}ms",
-            now.elapsed().as_millis()
+            start.elapsed().as_millis()
         );
         Ok(self.parse_data(res?))
     }
 
+    /// Wait for one poll response until the stall deadline.
+    ///
+    /// A response that is already queued wins over an expired deadline; the
+    /// timer branch checks the queue once more so a response cannot be lost to
+    /// the select race and then trigger a spurious `POLL_STALL`.
+    async fn wait_poll_response(&self) -> RawResult<RawResult<TmqRecvData>> {
+        match self.poll_stall_deadline() {
+            Some(deadline) => tokio::select! {
+                biased;
+                res = self.poll_res_reader.recv_async() => {
+                    res.map_err(|_| RawError::from_string(POLL_RES_QUEUE_CLOSED))
+                }
+                _ = async {
+                    if deadline > tokio::time::Instant::now() {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                } => {
+                    match self.poll_res_reader.try_recv() {
+                        Ok(res) => Ok(res),
+                        Err(flume::TryRecvError::Disconnected) => {
+                            Err(RawError::from_string(POLL_RES_QUEUE_CLOSED))
+                        }
+                        Err(flume::TryRecvError::Empty) => Err(self.poll_stall_error()),
+                    }
+                }
+            },
+            None => self
+                .poll_res_reader
+                .recv_async()
+                .await
+                .map_err(|_| RawError::from_string(POLL_RES_QUEUE_CLOSED)),
+        }
+    }
+
+    /// Take a queued poll response without waiting. Returns None when the
+    /// queue is empty; a disconnected queue is returned as an error response
+    /// so callers can propagate it.
+    fn take_queued_response(&self) -> Option<RawResult<TmqRecvData>> {
+        match self.poll_res_reader.try_recv() {
+            Ok(res) => {
+                // The CONN_CLOSED sentinel is queued by terminal cleanup
+                // without a matching request; only a real poll response
+                // implies an outstanding one.
+                let expect_outstanding =
+                    !matches!(&res, Err(err) if err.code() == WS_ERROR_NO::CONN_CLOSED.as_code());
+                self.dec_poll_outstanding(expect_outstanding);
+                tracing::trace!("poll response from queue: {res:?}");
+                Some(res)
+            }
+            Err(flume::TryRecvError::Empty) => None,
+            Err(flume::TryRecvError::Disconnected) => {
+                Some(Err(RawError::from_string(POLL_RES_QUEUE_CLOSED)))
+            }
+        }
+    }
+
+    fn poll_stall_deadline(&self) -> Option<tokio::time::Instant> {
+        if self.poll_outstanding.load(Ordering::Relaxed) == 0 {
+            self.poll_stall_started_at.store(0, Ordering::Relaxed);
+            return None;
+        }
+        let mut started = self.poll_stall_started_at.load(Ordering::Relaxed);
+        if started == 0 {
+            started = now_millis();
+            self.poll_stall_started_at.store(started, Ordering::Relaxed);
+        }
+        let elapsed = now_millis().saturating_sub(started);
+        let remaining = (self.poll_stall_timeout.as_millis() as u64).saturating_sub(elapsed);
+        Some(tokio::time::Instant::now() + Duration::from_millis(remaining))
+    }
+
+    fn poll_stall_error(&self) -> RawError {
+        let started = self.poll_stall_started_at.load(Ordering::Relaxed);
+        let elapsed = now_millis().saturating_sub(started);
+        let outstanding = self.poll_outstanding.load(Ordering::Relaxed);
+        tracing::error!(
+            elapsed_ms = elapsed,
+            outstanding,
+            "poll stall: no poll response for {} ms",
+            elapsed
+        );
+        // Keep the consumer usable: a caller that retries gets another report
+        // after a full timeout instead of a permanent error. With no request
+        // outstanding there is nothing to keep timing.
+        let rearm = if outstanding == 0 { 0 } else { now_millis() };
+        self.poll_stall_started_at.store(rearm, Ordering::Relaxed);
+        RawError::from_code(WS_ERROR_NO::POLL_STALL.as_code()).context(format!(
+            "no poll response for {elapsed} ms (timeout {} ms, outstanding {outstanding})",
+            self.poll_stall_timeout.as_millis()
+        ))
+    }
+
+    #[allow(deprecated)]
     fn dec_poll_outstanding(&self, expect_outstanding: bool) {
         let _ = self
             .poll_outstanding
@@ -623,6 +723,9 @@ impl Consumer {
                 }
                 Some(x.saturating_sub(1))
             });
+        if self.poll_outstanding.load(Ordering::Relaxed) == 0 {
+            self.poll_stall_started_at.store(0, Ordering::Relaxed);
+        }
     }
 
     async fn auto_commit(&self) {
@@ -824,7 +927,7 @@ impl AsAsyncConsumer for Consumer {
 
                 let action = TmqSend::Seek(OffsetSeekArgs {
                     req_id: self.sender.req_id(),
-                    topic: topic_name.to_string(),
+                    topic: topic_name.clone(),
                     vgroup_id,
                     offset,
                 });
@@ -860,6 +963,8 @@ impl AsAsyncConsumer for Consumer {
         )>,
     > {
         match timeout {
+            // Duration::MAX means no caller deadline; poll_timeout keeps
+            // issuing bounded slices until a message arrives.
             Timeout::Never | Timeout::None => self.poll_timeout(Duration::MAX).await,
             Timeout::Duration(timeout) => self.poll_timeout(timeout).await,
         }
@@ -1086,6 +1191,7 @@ static AVAILABLE_PARAMS: Lazy<HashSet<&str>> = Lazy::new(|| {
     params.insert("replica");
     params.insert("msg.consume.rawdata");
     params.insert("timeout");
+    params.insert("poll.stall.timeout");
     params.insert("max_queue_length");
     params.insert("max_errors_in_window");
     params.insert("busy_threshold");
@@ -1147,25 +1253,15 @@ impl TmqBuilder {
             .params
             .get("experimental.snapshot.enable")
             .or_else(|| dsn.params.get("snapshot"))
-            .and_then(|s| {
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s.to_string())
-                }
-            })
+            .filter(|s| !s.is_empty())
+            .cloned()
             .unwrap_or("false".to_string());
 
         let with_table_name = dsn
             .params
             .get("msg.with.table.name")
-            .and_then(|s| {
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s.to_string())
-                }
-            })
+            .filter(|s| !s.is_empty())
+            .cloned()
             .unwrap_or("true".to_string());
 
         let timeout = if let Some(timeout) = dsn.get("timeout") {
@@ -1174,13 +1270,24 @@ impl TmqBuilder {
             Timeout::Duration(Duration::from_secs(5))
         };
 
-        let offset_seek = dsn.params.get("offset").and_then(|s| {
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.to_string())
-            }
-        });
+        let poll_stall_timeout = match dsn.get("poll.stall.timeout") {
+            Some(value) => match Timeout::from_str(value).map_err(RawError::from_any)? {
+                Timeout::Duration(duration)
+                    if duration >= Duration::from_millis(1)
+                        && duration.as_millis() <= u64::MAX as u128 =>
+                {
+                    duration
+                }
+                _ => {
+                    return Err(RawError::from_string(
+                        "poll.stall.timeout must be at least 1ms and fit in milliseconds",
+                    ))
+                }
+            },
+            None => Duration::from_secs(5 * 60),
+        };
+
+        let offset_seek = dsn.params.get("offset").filter(|s| !s.is_empty()).cloned();
 
         let enable_batch_meta = dsn
             .get("msg.enable.batchmeta")
@@ -1195,15 +1302,11 @@ impl TmqBuilder {
                 }
             })
             .or_else(|| Some("1".to_string()))
-            .and_then(|s| {
-                if matches!(
+            .filter(|s| {
+                !matches!(
                     s.as_str(),
                     "0" | "F" | "false" | "FALSE" | "no" | "N" | "NO"
-                ) {
-                    None
-                } else {
-                    Some(s)
-                }
+                )
             });
 
         let msg_consume_excluded = dsn
@@ -1261,6 +1364,7 @@ impl TmqBuilder {
             info,
             conf,
             timeout,
+            poll_stall_timeout,
             server_version: std::sync::OnceLock::new(),
         })
     }
@@ -1275,7 +1379,7 @@ impl TmqBuilder {
             .instrument(span.clone())
             .await?;
 
-        let (message_tx, message_rx) = flume::bounded(100);
+        let (message_tx, message_rx) = mpsc::channel(100);
         let (close_tx, close_rx) = watch::channel(false);
 
         // Poll responses are pushed into this queue by the connection task and
@@ -1335,7 +1439,8 @@ impl TmqBuilder {
             message_id: AtomicU64::new(0),
             poll_res_reader: poll_res_receiver,
             poll_outstanding: AtomicUsize::new(0),
-            last_poll_time: AtomicU64::new(0),
+            poll_stall_timeout: self.poll_stall_timeout,
+            poll_stall_started_at: AtomicU64::new(0),
             tz: self.info.tz,
         })
     }
@@ -1365,7 +1470,8 @@ pub struct Consumer {
     message_id: AtomicU64,
     poll_res_reader: flume::Receiver<RawResult<TmqRecvData>>,
     poll_outstanding: AtomicUsize,
-    last_poll_time: AtomicU64,
+    poll_stall_timeout: Duration,
+    poll_stall_started_at: AtomicU64,
     tz: Option<Tz>,
 }
 
@@ -1482,8 +1588,10 @@ mod tests {
     use taos_query::tmq::Timeout;
     use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 
-    use super::{Consumer, TaosBuilder, TmqBuilder, WsTmqAgent, WsTmqSender};
-    use crate::consumer::messages::{TmqInit, TmqRecvData, WsMessage};
+    use super::{now_millis, Consumer, TaosBuilder, TmqBuilder, WsTmqAgent, WsTmqSender};
+    use crate::consumer::messages::{
+        MessageType, TmqInit, TmqPoll, TmqRecvData, TmqSend, WsMessage,
+    };
     use crate::consumer::{Data, Meta};
 
     fn tmq_conf(enable_batch_meta: Option<&str>) -> TmqInit {
@@ -1502,7 +1610,30 @@ mod tests {
         tmq_conf: TmqInit,
         scripted_responses: Vec<taos_query::RawResult<TmqRecvData>>,
     ) -> Consumer {
-        let (sender, receiver) = flume::unbounded::<WsMessage>();
+        build_mock_consumer_inner(builder, tmq_conf, scripted_responses, false).0
+    }
+
+    fn build_mock_consumer_with_poll_sender(
+        builder: TaosBuilder,
+        tmq_conf: TmqInit,
+        scripted_responses: Vec<taos_query::RawResult<TmqRecvData>>,
+    ) -> (Consumer, flume::Sender<taos_query::RawResult<TmqRecvData>>) {
+        let (consumer, sender, _) =
+            build_mock_consumer_inner(builder, tmq_conf, scripted_responses, false);
+        (consumer, sender)
+    }
+
+    fn build_mock_consumer_inner(
+        builder: TaosBuilder,
+        tmq_conf: TmqInit,
+        scripted_responses: Vec<taos_query::RawResult<TmqRecvData>>,
+        simulate_poll_blocking: bool,
+    ) -> (
+        Consumer,
+        flume::Sender<taos_query::RawResult<TmqRecvData>>,
+        Arc<AtomicUsize>,
+    ) {
+        let (sender, mut receiver) = mpsc::channel::<WsMessage>(100);
         let queries: WsTmqAgent = Arc::new(dashmap::DashMap::new());
         let tmq_sender = WsTmqSender {
             req_id: Arc::new(AtomicU64::new(1)),
@@ -1510,21 +1641,47 @@ mod tests {
             queries: queries.clone(),
         };
 
+        let (poll_res_sender, poll_res_reader) = flume::unbounded();
+        let poll_res_writer = poll_res_sender.clone();
+        let poll_requests = Arc::new(AtomicUsize::new(0));
         let scripted_responses = Arc::new(Mutex::new(VecDeque::from(scripted_responses)));
         tokio::spawn({
             let scripted_responses = scripted_responses.clone();
+            let poll_requests = poll_requests.clone();
             async move {
-                while let Ok(message) = receiver.recv_async().await {
+                while let Some(message) = receiver.recv().await {
                     let req_id = message.req_id();
+                    let is_poll = matches!(&message, WsMessage::Command(TmqSend::Poll { .. }));
+                    if is_poll {
+                        poll_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if is_poll && simulate_poll_blocking {
+                        if let WsMessage::Command(TmqSend::Poll { blocking_time, .. }) = &message {
+                            let delay = Duration::from_millis((*blocking_time).max(0) as u64);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
+                    }
                     let response = {
                         let mut scripted_responses = scripted_responses.lock().await;
                         scripted_responses.pop_front().unwrap_or_else(|| {
-                            Ok(TmqRecvData::Subscribe {
-                                list_instances: None,
-                            })
+                            if is_poll {
+                                // An unscripted poll is an empty poll, not a
+                                // protocol response for another action.
+                                Ok(TmqRecvData::Poll(TmqPoll::default()))
+                            } else {
+                                Ok(TmqRecvData::Subscribe {
+                                    list_instances: None,
+                                })
+                            }
                         })
                     };
-                    if let Some((_, tx)) = queries.remove(&req_id) {
+                    if is_poll {
+                        // Like `conn::run`, push poll responses into the shared
+                        // queue instead of a per-request channel.
+                        let _ = poll_res_sender.send_async(response).await;
+                    } else if let Some((_, tx)) = queries.remove(&req_id) {
                         let _ = tx.send(response).await;
                     }
                 }
@@ -1532,10 +1689,9 @@ mod tests {
         });
 
         let (close_signal, _) = watch::channel(false);
-        let (_poll_res_sender, poll_res_reader) = flume::unbounded();
         let auto_commit = tmq_conf.auto_commit == "true";
 
-        Consumer {
+        let consumer = Consumer {
             conn: builder.build_conn_request(),
             builder,
             conn_id: 1,
@@ -1551,9 +1707,11 @@ mod tests {
             message_id: AtomicU64::new(0),
             poll_res_reader,
             poll_outstanding: AtomicUsize::new(0),
-            last_poll_time: AtomicU64::new(0),
+            poll_stall_timeout: Duration::from_secs(5 * 60),
+            poll_stall_started_at: AtomicU64::new(0),
             tz: None,
-        }
+        };
+        (consumer, poll_res_writer, poll_requests)
     }
 
     /// `TEST_POLLING_LOST` is process-global: while one test sets it, every
@@ -3013,101 +3171,290 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_poll_network_packet_loss() -> anyhow::Result<()> {
+    async fn test_poll_late_response_after_stall_can_fetch_meta() -> anyhow::Result<()> {
         use futures::{SinkExt, StreamExt};
-        use serde_json::json;
-        use taos_query::AsyncTBuilder;
-        use tokio::sync::mpsc;
-        use tokio::task::JoinHandle;
-        use tracing::debug;
+        use serde_json::{json, Value};
+        use taos_query::prelude::{AsyncTBuilder, IsAsyncMeta, MessageSet};
         use warp::Filter;
 
-        let poll_handle: JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
-            let tmq = TmqBuilder::from_dsn("ws://127.0.0.1:8864?group.id=10")?;
-            let consumer = tmq.build().await?;
-            let timeout = Duration::from_secs(5);
-
-            loop {
-                match consumer.poll_timeout(timeout).await? {
-                    Some(res) => {
-                        debug!("Received message: {res:?}");
-                        break;
-                    }
-                    None => debug!("No message received within timeout"),
-                }
-            }
-
-            Ok(())
-        });
-
-        let (close_tx, mut close_rx) = mpsc::channel(1);
-
-        let routes = warp::path!("rest" / "tmq").and(warp::ws()).map({
-            move |ws: warp::ws::Ws| {
-                let close = close_tx.clone();
-                ws.on_upgrade(move |ws| async {
-                    let close = close;
-                    let mut poll_cnt = 0;
+        let _guard = polling_lost_lock().lock().await;
+        let (release, release_rx) = watch::channel(false);
+        let poll_requests = Arc::new(AtomicUsize::new(0));
+        let requests = poll_requests.clone();
+        let routes =
+            warp::path!("rest" / "tmq")
+                .and(warp::ws())
+                .map(move |ws: warp::ws::Ws| {
+                    let mut release = release_rx.clone();
+                    let requests = requests.clone();
+                    ws.on_upgrade(move |ws| async move {
                     let (mut tx, mut rx) = ws.split();
-
-                    while let Some(msg) = rx.next().await {
-                        let msg = msg.unwrap();
-                        debug!("ws recv msg: {msg:?}");
-                        if msg.is_text() {
-                            let text = msg.to_str().unwrap();
-                            if text.contains("version") {
-                                let data = json!({
-                                    "code": 0,
-                                    "message": "version message",
-                                    "action": "version",
-                                    "req_id": 1,
-                                    "version": "3.0"
-                                });
-                                let msg = warp::ws::Message::text(data.to_string());
-                                let _ = tx.send(msg).await;
-                            } else if text.contains("poll") {
-                                if poll_cnt == 0 {
-                                    debug!("first poll, waiting for 60 seconds");
-                                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                                    poll_cnt += 1;
-                                } else if poll_cnt == 1 {
-                                    debug!("second poll, sending message and closing");
-                                    let data = json!({
-                                        "code": 0,
-                                        "message": "",
-                                        "action": "poll",
-                                        "req_id": 2,
-                                        "timing": 1277505,
-                                        "have_message": true,
-                                        "topic": "topic_1748505708",
-                                        "database": "test_1748505708",
-                                        "vgroup_id": 56,
-                                        "message_type": 1,
-                                        "message_id": 1561,
-                                        "offset": 5621
-                                    });
-                                    let msg = warp::ws::Message::text(data.to_string());
-                                    let _ = tx.send(msg).await;
-                                    let _ = close.send(()).await;
+                    while let Some(Ok(message)) = rx.next().await {
+                        let Ok(text) = message.to_str() else {
+                            continue;
+                        };
+                        let request: Value = serde_json::from_str(text).unwrap();
+                        let req_id = request["args"]["req_id"].as_u64().unwrap_or(1);
+                        let response = match request["action"].as_str() {
+                            Some("version") => json!({
+                                "code": 0, "message": "", "action": "version", "req_id": req_id,
+                                "version": "3.0"
+                            }),
+                            Some("poll") => {
+                                requests.fetch_add(1, Ordering::Relaxed);
+                                if release.wait_for(|ready| *ready).await.is_err() {
                                     break;
                                 }
+                                json!({
+                                    "code": 0, "message": "", "action": "poll", "req_id": req_id,
+                                    "timing": 0,
+                                    "have_message": true, "topic": "test_topic", "database": "test",
+                                    "vgroup_id": 1, "message_type": 2, "message_id": 7, "offset": 42
+                                })
                             }
+                            Some("fetch_json_meta") => {
+                                assert_eq!(request["args"]["message_id"], 7);
+                                json!({
+                                    "code": 0, "message": "", "action": "fetch_json_meta",
+                                    "req_id": req_id,
+                                    "data": {"type": "delete", "sql": "DELETE FROM test.records"}
+                                })
+                            }
+                            _ => continue,
+                        };
+                        if tx.send(warp::ws::Message::text(response.to_string())).await.is_err() {
+                            break;
                         }
                     }
                 })
-            }
-        });
+                });
 
-        let (_, server) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 8864), async move {
-                let _ = close_rx.recv().await;
-                debug!("Shutting down...");
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(warp::serve(routes).incoming(listener).run());
+        let builder = TmqBuilder::from_dsn(format!(
+            "ws://127.0.0.1:{port}?group.id=stall&poll.stall.timeout=150ms"
+        ))?;
+        let consumer = builder.build().await?;
+
+        let err = consumer
+            .poll_timeout(Duration::from_secs(5))
+            .await
+            .expect_err("the first poll must stall while the response is delayed");
+        assert_eq!(
+            err.code(),
+            crate::query::asyn::WS_ERROR_NO::POLL_STALL.as_code()
+        );
+        assert_eq!(poll_requests.load(Ordering::Relaxed), 1);
+        release.send(true)?;
+
+        let (_, MessageSet::Meta(meta)) = consumer
+            .poll_timeout(Duration::from_secs(5))
+            .await?
+            .expect("the original response must still be delivered")
+        else {
+            panic!("expected metadata");
+        };
+        let metadata = tokio::time::timeout(Duration::from_secs(5), meta.as_json_meta()).await??;
+        assert_eq!(
+            metadata.iter().next().unwrap().to_string(),
+            "DELETE FROM test.records"
+        );
+        assert_eq!(poll_requests.load(Ordering::Relaxed), 1);
+        drop(consumer);
+        server.abort();
+        Ok(())
+    }
+
+    /// Regression: when the connection drops while no poll is in flight, the
+    /// consumer must re-subscribe on the new connection before sending polls.
+    /// The mock server closes the first connection right after answering a
+    /// poll (which clears the client-side poll cache), then records the first
+    /// action received on the reconnected session.
+    #[tokio::test]
+    async fn test_reconnect_resubscribes_without_inflight_poll() -> anyhow::Result<()> {
+        use futures::{SinkExt, StreamExt};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use taos_query::prelude::*;
+        use tokio::sync::Mutex as TokioMutex;
+        use warp::Filter;
+
+        // Actions (excluding version) observed on each accepted connection.
+        let actions: Arc<TokioMutex<Vec<Vec<String>>>> = Arc::new(TokioMutex::new(Vec::new()));
+        let conn_idx = Arc::new(AtomicUsize::new(0));
+        // Set by the test once the first poll response has been consumed, so
+        // the mock drops the connection only when no poll is in flight.
+        let first_poll_done = Arc::new(AtomicBool::new(false));
+
+        let actions_srv = actions.clone();
+        let conn_idx_srv = conn_idx.clone();
+        let first_poll_done_srv = first_poll_done.clone();
+
+        let routes = warp::path!("rest" / "tmq")
+            .and(warp::ws())
+            .map(move |ws: warp::ws::Ws| {
+                let actions = actions_srv.clone();
+                let first_poll_done = first_poll_done_srv.clone();
+                let idx = conn_idx_srv.fetch_add(1, Ordering::SeqCst);
+                ws.on_upgrade(move |ws| async move {
+                    let (mut tx, mut rx) = ws.split();
+                    {
+                        let mut guard = actions.lock().await;
+                        while guard.len() <= idx {
+                            guard.push(Vec::new());
+                        }
+                    }
+                    while let Some(Ok(msg)) = rx.next().await {
+                        let Ok(text) = msg.to_str() else { continue };
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+                            continue;
+                        };
+                        let action = value
+                            .get("action")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or_default();
+                        // Requests carry `req_id` inside `args`; responses must
+                        // echo it at the top level.
+                        let req_id = value
+                            .get("req_id")
+                            .or_else(|| value.get("args").and_then(|args| args.get("req_id")))
+                            .cloned()
+                            .unwrap_or(json!(0));
+                        match action {
+                            "version" => {
+                                let _ = tx
+                                    .send(warp::ws::Message::text(
+                                        json!({
+                                            "code": 0,
+                                            "message": "",
+                                            "action": "version",
+                                            "req_id": req_id,
+                                            "version": "3.0"
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await;
+                            }
+                            "subscribe" => {
+                                actions.lock().await[idx].push(action.to_string());
+                                let _ = tx
+                                    .send(warp::ws::Message::text(
+                                        json!({
+                                            "code": 0,
+                                            "message": "",
+                                            "action": "subscribe",
+                                            "req_id": req_id
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .await;
+                            }
+                            "poll" => {
+                                actions.lock().await[idx].push(action.to_string());
+                                // Connection #0 returns one message so the test
+                                // can prove the response was consumed (which
+                                // clears the client-side poll cache) before the
+                                // mock drops the connection.
+                                let response = if idx == 0 {
+                                    json!({
+                                        "code": 0,
+                                        "message": "",
+                                        "action": "poll",
+                                        "req_id": req_id,
+                                        "timing": 0,
+                                        "have_message": true,
+                                        "topic": "topic_resubscribe",
+                                        "database": "db_resubscribe",
+                                        "vgroup_id": 1,
+                                        "message_type": 1,
+                                        "message_id": 1,
+                                        "offset": 1
+                                    })
+                                } else {
+                                    json!({
+                                        "code": 0,
+                                        "message": "",
+                                        "action": "poll",
+                                        "req_id": req_id,
+                                        "timing": 0,
+                                        "have_message": false
+                                    })
+                                };
+                                let _ =
+                                    tx.send(warp::ws::Message::text(response.to_string())).await;
+                                if idx == 0 {
+                                    // Wait until the client has processed the
+                                    // empty poll response (clearing its poll
+                                    // cache) before dropping the connection.
+                                    let deadline =
+                                        tokio::time::Instant::now() + Duration::from_secs(5);
+                                    while !first_poll_done.load(Ordering::SeqCst)
+                                        && tokio::time::Instant::now() < deadline
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(10)).await;
+                                    }
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                })
             });
 
-        server.await;
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(warp::serve(routes).incoming(listener).run());
 
-        poll_handle.await??;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let builder = TmqBuilder::from_dsn(format!("ws://{addr}?group.id=10"))?;
+            let mut consumer = builder.build_consumer().await?;
+            consumer.subscribe(["topic_resubscribe"]).await?;
 
+            // First poll: consume one message, which clears the poll cache;
+            // then tell the mock server it is safe to drop the connection.
+            let first = consumer.poll_timeout(Duration::from_millis(5000)).await?;
+            assert!(
+                first.is_some(),
+                "first poll must consume the mock message before the disconnect"
+            );
+            first_poll_done.store(true, Ordering::SeqCst);
+
+            // Wait until the connection task has started reconnecting. With
+            // the fix the re-subscription is sent as part of the reconnect.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while conn_idx.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            // Force a poll on the reconnected session. With the bug this poll
+            // would be the first action on connection #2.
+            let _ = consumer.poll_timeout(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+
+        let recorded = actions.lock().await.clone();
+        assert!(
+            recorded.len() >= 2,
+            "expected a reconnect, recorded: {recorded:?}"
+        );
+        assert!(
+            !recorded[1].is_empty(),
+            "no action received on the reconnected session: {recorded:?}"
+        );
+        assert_eq!(
+            recorded[1][0], "subscribe",
+            "first action after reconnect must be subscribe, got: {:?}",
+            recorded[1]
+        );
+
+        server.abort();
         Ok(())
     }
 
@@ -3191,11 +3538,17 @@ mod tests {
             }
         });
 
-        let (_, server) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 7749), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 7749)))
+                .await
+                .expect("failed to bind to address");
+        let server = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 let _ = close_rx.recv().await;
                 debug!("Shutting down...");
-            });
+            })
+            .run();
 
         server.await;
 
@@ -3293,10 +3646,17 @@ mod tests {
                 })
             });
 
-        let (addr, server) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 0), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("failed to bind to address");
+        let addr = listener.local_addr().expect("failed to get local address");
+        let server = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 let _ = shutdown_rx.recv_async().await;
-            });
+            })
+            .run();
         let server_handle = tokio::spawn(server);
 
         let consumer = TmqBuilder::from_dsn(format!("ws://{addr}?group.id=10"))?
@@ -3399,10 +3759,17 @@ mod tests {
                 })
             });
 
-        let (addr, server) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 0), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("failed to bind to address");
+        let addr = listener.local_addr().expect("failed to get local address");
+        let server = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 let _ = shutdown_rx.recv_async().await;
-            });
+            })
+            .run();
         let server_handle = tokio::spawn(server);
 
         let consumer = TmqBuilder::from_dsn(format!("ws://{addr}?group.id=10"))?
@@ -3465,7 +3832,7 @@ mod tests {
         use crate::query::messages::WsConnReq;
         use crate::TaosBuilder;
 
-        let (ws_sender, _ws_receiver) = flume::unbounded();
+        let (ws_sender, _ws_receiver) = mpsc::channel(1);
         let (poll_res_sender, poll_res_reader) = flume::unbounded();
         // No poll is in flight, as after a terminal disconnect while idle:
         // the sentinel is queued with a zero outstanding count.
@@ -3496,7 +3863,8 @@ mod tests {
             message_id: AtomicU64::new(0),
             poll_res_reader,
             poll_outstanding: AtomicUsize::new(0),
-            last_poll_time: AtomicU64::new(0),
+            poll_stall_timeout: Duration::from_secs(5 * 60),
+            poll_stall_started_at: AtomicU64::new(0),
             tz: None,
         };
 
@@ -3596,10 +3964,17 @@ mod tests {
                 })
             });
 
-        let (addr, server) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 0), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("failed to bind to address");
+        let addr = listener.local_addr().expect("failed to get local address");
+        let server = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 let _ = shutdown_rx.recv_async().await;
-            });
+            })
+            .run();
         let server_handle = tokio::spawn(server);
 
         let consumer = TmqBuilder::from_dsn(format!("ws://{addr}?group.id=10"))?
@@ -4354,6 +4729,7 @@ mod tests {
             "token",
             "adapter_ha",
             "timeout",
+            "poll.stall.timeout",
             "group.id",
             "client.id",
             "auto.offset.reset",
@@ -4368,6 +4744,382 @@ mod tests {
             "td.connect.token",
         ];
         assert_eq!(TmqBuilder::available_params(), expected);
+    }
+
+    #[test]
+    fn test_poll_stall_timeout_config() {
+        let builder = TmqBuilder::new("tmq+ws://localhost:6041/test?group.id=g").unwrap();
+        assert_eq!(builder.poll_stall_timeout, Duration::from_secs(5 * 60));
+
+        let builder =
+            TmqBuilder::new("tmq+ws://localhost:6041/test?group.id=g&poll.stall.timeout=10s")
+                .unwrap();
+        assert_eq!(builder.poll_stall_timeout, Duration::from_secs(10));
+
+        assert!(TmqBuilder::new(
+            "tmq+ws://localhost:6041/test?group.id=g&poll.stall.timeout=never"
+        )
+        .is_err());
+        assert!(
+            TmqBuilder::new("tmq+ws://localhost:6041/test?group.id=g&poll.stall.timeout=0")
+                .is_err()
+        );
+        assert!(TmqBuilder::new(
+            "tmq+ws://localhost:6041/test?group.id=g&poll.stall.timeout=500us"
+        )
+        .is_err());
+        assert!(
+            TmqBuilder::new("tmq+ws://localhost:6041/test?group.id=g&poll.stall.timeout=1ms")
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_poll_timeout_keeps_total_deadline_across_empty_polls() {
+        let builder = TaosBuilder::from_dsn("ws://total-deadline.example:6041").unwrap();
+        let mut consumer = build_mock_consumer(builder, tmq_conf(None), vec![]);
+        consumer.poll_stall_timeout = Duration::from_millis(10);
+
+        let started = Instant::now();
+        let message = consumer
+            .poll_timeout(Duration::from_millis(30))
+            .await
+            .expect("empty polls must not be errors");
+        assert!(message.is_none());
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "Duration must keep the caller's total deadline, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_poll_response_margin_is_bounded() {
+        assert_eq!(
+            super::poll_response_margin(Duration::from_millis(500)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            super::poll_response_margin(Duration::from_secs(5 * 60)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            super::poll_response_margin(Duration::from_millis(1)),
+            Duration::from_micros(500)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_poll_timeout_zero_delivers_queued_response() {
+        let builder = TaosBuilder::from_dsn("ws://zero-timeout-queue.example:6041").unwrap();
+        let (consumer, poll_writer) =
+            build_mock_consumer_with_poll_sender(builder, tmq_conf(None), vec![]);
+        consumer.poll_outstanding.store(1, Ordering::Relaxed);
+        poll_writer
+            .send_async(Ok(TmqRecvData::Poll(TmqPoll {
+                message_id: 7,
+                have_message: true,
+                message_type: MessageType::Data,
+                ..Default::default()
+            })))
+            .await
+            .unwrap();
+
+        let message = consumer
+            .poll_timeout(Duration::ZERO)
+            .await
+            .expect("a queued response must be delivered at a zero timeout");
+        assert!(message.is_some());
+        assert_eq!(consumer.message_id.load(Ordering::Relaxed), 7);
+    }
+
+    #[tokio::test]
+    async fn test_poll_timeout_zero_sends_one_nonblocking_request() {
+        let builder = TaosBuilder::from_dsn("ws://zero-timeout-send.example:6041").unwrap();
+        let (mut consumer, _poll_writer) =
+            build_mock_consumer_with_poll_sender(builder, tmq_conf(None), vec![]);
+        let (sender, mut receiver) = mpsc::channel(2);
+        consumer.sender.sender = sender;
+
+        assert!(consumer
+            .poll_timeout(Duration::ZERO)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WsMessage::Command(TmqSend::Poll {
+                blocking_time: 0,
+                ..
+            }))
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_poll_timeout_during_send_leaves_no_outstanding_request() {
+        use taos_query::prelude::AsAsyncConsumer;
+
+        let builder = TaosBuilder::from_dsn("ws://full-send-queue.example:6041").unwrap();
+        let (mut consumer, _poll_writer) =
+            build_mock_consumer_with_poll_sender(builder, tmq_conf(None), vec![]);
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender
+            .try_send(WsMessage::Raw(super::Message::Close(None)))
+            .unwrap();
+        consumer.sender.sender = sender;
+
+        assert!(consumer
+            .poll_timeout(Duration::from_millis(10))
+            .await
+            .unwrap()
+            .is_none());
+        let _ = receiver.try_recv().unwrap();
+
+        let commit = tokio::time::timeout(Duration::from_millis(20), consumer.commit_all()).await;
+        assert!(
+            commit.is_err(),
+            "commit must wait for its response, got {commit:?}"
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WsMessage::Command(TmqSend::Commit(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_poll_stall_during_auto_commit_preserves_late_response() {
+        let builder = TaosBuilder::from_dsn("ws://stall-auto-commit.example:6041").unwrap();
+        let (mut consumer, poll_writer) =
+            build_mock_consumer_with_poll_sender(builder, tmq_conf(None), vec![]);
+        let (sender, mut receiver) = mpsc::channel(2);
+        consumer.sender.sender = sender;
+        consumer.auto_commit_interval_ms = Some(0);
+        consumer.poll_stall_timeout = Duration::from_millis(30);
+        assert!(consumer
+            .parse_data(TmqRecvData::Poll(TmqPoll {
+                message_id: 7,
+                have_message: true,
+                message_type: MessageType::Data,
+                ..Default::default()
+            }))
+            .is_some());
+        consumer.poll_outstanding.store(1, Ordering::Relaxed);
+        let now = now_millis();
+        consumer.poll_stall_started_at.store(now, Ordering::Relaxed);
+
+        let err = tokio::time::timeout(
+            Duration::from_millis(200),
+            consumer.poll(Duration::from_secs(1)),
+        )
+        .await
+        .expect("auto-commit must not hide the stall deadline")
+        .expect_err("missing response must trigger a stall");
+        assert_eq!(
+            err.code(),
+            crate::query::asyn::WS_ERROR_NO::POLL_STALL.as_code()
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "no commit or poll may be sent while a poll is in flight"
+        );
+
+        poll_writer
+            .send(Ok(TmqRecvData::Poll(TmqPoll {
+                message_id: 8,
+                have_message: true,
+                message_type: MessageType::Data,
+                ..Default::default()
+            })))
+            .unwrap();
+        assert!(consumer
+            .poll_timeout(Duration::ZERO)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(consumer.message_id.load(Ordering::Relaxed), 8);
+        assert_eq!(consumer.poll_outstanding.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_short_empty_poll_uses_one_request() {
+        let builder = TaosBuilder::from_dsn("ws://short-poll.example:6041").unwrap();
+        let (consumer, _poll_writer, poll_requests) =
+            build_mock_consumer_inner(builder, tmq_conf(None), vec![], true);
+
+        let started = Instant::now();
+        let message = consumer
+            .poll_timeout(Duration::from_millis(500))
+            .await
+            .expect("an empty poll must not be an error");
+
+        assert!(message.is_none());
+        assert_eq!(
+            poll_requests.load(Ordering::Relaxed),
+            1,
+            "a 500ms empty poll must not fan out into multiple requests"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(400));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_short_empty_poll_accounts_for_millisecond_rounding() {
+        let builder = TaosBuilder::from_dsn("ws://short-poll.example:6041").unwrap();
+        let (mut consumer, poll_writer) =
+            build_mock_consumer_with_poll_sender(builder, tmq_conf(None), vec![]);
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender
+            .try_send(WsMessage::Raw(super::Message::Close(None)))
+            .unwrap();
+        consumer.sender.sender = sender;
+
+        let mut poll = std::pin::pin!(consumer.poll_timeout(Duration::from_millis(500)));
+        assert!(futures::poll!(poll.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_micros(100)).await;
+        assert!(matches!(receiver.try_recv(), Ok(WsMessage::Raw(_))));
+        assert!(futures::poll!(poll.as_mut()).is_pending());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WsMessage::Command(TmqSend::Poll {
+                blocking_time: 449,
+                ..
+            }))
+        ));
+
+        tokio::time::advance(Duration::from_millis(449)).await;
+        poll_writer
+            .send(Ok(TmqRecvData::Poll(TmqPoll::default())))
+            .unwrap();
+        assert!(matches!(
+            futures::poll!(poll.as_mut()),
+            std::task::Poll::Ready(Ok(None))
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_wait_poll_response_prefers_queued_response_at_deadline() {
+        let builder = TaosBuilder::from_dsn("ws://stall-race.example:6041").unwrap();
+        let (mut consumer, poll_writer) =
+            build_mock_consumer_with_poll_sender(builder, tmq_conf(None), vec![]);
+        consumer.poll_stall_timeout = Duration::from_millis(10);
+        consumer.poll_outstanding.store(1, Ordering::Relaxed);
+        consumer
+            .poll_stall_started_at
+            .store(now_millis().saturating_sub(20).max(1), Ordering::Relaxed);
+        poll_writer
+            .send_async(Ok(TmqRecvData::Poll(TmqPoll::default())))
+            .await
+            .unwrap();
+
+        let res = consumer
+            .wait_poll_response()
+            .await
+            .expect("a queued response must win over the expired deadline");
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_poll_stall_start_kept_until_all_polls_answered() {
+        let builder = TaosBuilder::from_dsn("ws://stall-multi-outstanding.example:6041").unwrap();
+        let consumer = build_mock_consumer(builder, tmq_conf(None), vec![]);
+        let started = now_millis().saturating_sub(100).max(1);
+        consumer.poll_outstanding.store(2, Ordering::Relaxed);
+        consumer
+            .poll_stall_started_at
+            .store(started, Ordering::Relaxed);
+
+        consumer.dec_poll_outstanding(true);
+        assert_eq!(
+            consumer.poll_stall_started_at.load(Ordering::Relaxed),
+            started,
+            "one answered poll must not restart the timer while another is outstanding"
+        );
+
+        consumer.dec_poll_outstanding(true);
+        assert_eq!(consumer.poll_stall_started_at.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_recv_timeout_never_continues_after_empty_polls() -> anyhow::Result<()> {
+        let builder = TaosBuilder::from_dsn("ws://never-empty-poll.example:6041")?;
+        let consumer = build_mock_consumer(
+            builder,
+            tmq_conf(None),
+            vec![
+                Ok(TmqRecvData::Poll(TmqPoll::default())),
+                Ok(TmqRecvData::Poll(TmqPoll::default())),
+                Ok(TmqRecvData::Poll(TmqPoll {
+                    message_id: 42,
+                    have_message: true,
+                    message_type: MessageType::Data,
+                    ..Default::default()
+                })),
+            ],
+        );
+
+        let message =
+            taos_query::prelude::AsAsyncConsumer::recv_timeout(&consumer, Timeout::Never).await?;
+
+        assert!(
+            message.is_some(),
+            "empty poll responses must not end Timeout::Never"
+        );
+        assert_eq!(consumer.message_id.load(Ordering::Relaxed), 42);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_poll_stall_returns_error_and_rearms() -> anyhow::Result<()> {
+        let builder = TaosBuilder::from_dsn("ws://poll-stall.example:6041")?;
+        let mut consumer = build_mock_consumer(builder, tmq_conf(None), vec![]);
+        consumer.poll_stall_timeout = Duration::from_millis(10);
+
+        let now = now_millis();
+        consumer.poll_outstanding.store(1, Ordering::Relaxed);
+        consumer
+            .poll_stall_started_at
+            .store(now.saturating_sub(11), Ordering::Relaxed);
+
+        let err = consumer
+            .poll(Duration::from_millis(10))
+            .await
+            .expect_err("an expired poll stall must be surfaced");
+        assert_eq!(
+            err.code(),
+            crate::query::asyn::WS_ERROR_NO::POLL_STALL.as_code()
+        );
+        // The session is not permanently broken: the timer is re-armed so a
+        // retrying caller is served and can be told again after another
+        // timeout.
+        assert!(consumer.poll_stall_started_at.load(Ordering::Relaxed) >= now);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_poll_stall_fires_while_waiting_for_response() -> anyhow::Result<()> {
+        let builder = TaosBuilder::from_dsn("ws://poll-stall-wait.example:6041")?;
+        let mut consumer = build_mock_consumer(builder, tmq_conf(None), vec![]);
+        consumer.poll_stall_timeout = Duration::from_millis(50);
+
+        let now = now_millis();
+        consumer.poll_outstanding.store(1, Ordering::Relaxed);
+        consumer
+            .poll_stall_started_at
+            .store(now.saturating_sub(40), Ordering::Relaxed);
+
+        let started = Instant::now();
+        let err = consumer
+            .poll(Duration::from_secs(5))
+            .await
+            .expect_err("the stall deadline must fire while waiting for a response");
+        assert_eq!(
+            err.code(),
+            crate::query::asyn::WS_ERROR_NO::POLL_STALL.as_code()
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(consumer.poll_stall_started_at.load(Ordering::Relaxed) >= now);
+        Ok(())
     }
 }
 

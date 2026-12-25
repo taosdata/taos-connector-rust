@@ -24,10 +24,7 @@
 db-path = "target/cargo-deny/advisory-dbs"
 db-urls = ["https://git.tdengine.net/taosdata/deps/advisory-db"]
 unmaintained = "none"
-ignore = [
-    # h2 unbounded empty DATA frames - warp 0.3.7 (dev-dep only) locked to hyper 0.14 which uses h2 0.3.x
-    "RUSTSEC-2026-0258",
-]
+ignore = []
 
 [licenses]
 allow = [

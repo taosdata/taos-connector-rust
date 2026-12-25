@@ -282,9 +282,9 @@ pub unsafe extern "C" fn taos_stmt_prepare(
 
         for field in stmt2.fields().unwrap() {
             if field.bind_type == BindType::Tag {
-                tag_fields.push(field.clone());
+                tag_fields.push(field);
             } else if field.bind_type == BindType::Column {
-                col_fields.push(field.clone());
+                col_fields.push(field);
             }
         }
 
@@ -1215,7 +1215,7 @@ impl TAOS_MULTI_BIND {
                     _ => unreachable!("unreachable branch"),
                 }
             },
-            _ => todo!(),
+            ty => panic!("bind type {ty} is not supported as a single value"),
         };
 
         debug!("to_value, value: {val:?}");
@@ -1386,7 +1386,7 @@ impl TAOS_MULTI_BIND {
                         ColumnView::from_geobytes::<&[u8], _, _, _>(vals)
                     }
                 }
-                _ => todo!(),
+                _ => panic!("to_column_view does not support bind type {ty}"),
             }
         };
 

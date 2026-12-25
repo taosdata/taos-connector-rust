@@ -793,14 +793,13 @@ pub unsafe extern "C" fn ws_tmq_get_topic_assignment(
                             *numOfAssignment = assignment_vec.len() as _;
                             *assignment = Box::into_raw(assignment_vec.into_boxed_slice()) as _;
                         }
-                        Code::SUCCESS.into()
                     }
                     None => {
                         *assignment = std::ptr::null_mut();
                         *numOfAssignment = 0;
-                        Code::SUCCESS.into()
                     }
                 }
+                Code::SUCCESS.into()
             } else {
                 set_error_and_get_code(WsError::new(Code::INVALID_PARA, "invalid consumer"))
             }

@@ -202,6 +202,15 @@ impl taos_query::AsyncTBuilder for TaosBuilder {
         }
     }
 
+    async fn validate_pooled_connection(&self, conn: &mut Self::Target) -> RawResult<()> {
+        match (&self.0, &mut conn.0) {
+            (TaosBuilderInner::Ws(builder), TaosInner::Ws(conn)) => {
+                builder.validate_pooled_connection(conn).await
+            }
+            _ => self.ping(conn).await,
+        }
+    }
+
     async fn ready(&self) -> bool {
         match &self.0 {
             TaosBuilderInner::Native(b) => {

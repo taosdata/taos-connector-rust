@@ -221,7 +221,8 @@ impl Block {
 
     #[inline]
     pub fn as_raw_block(&self) -> &RawBlock {
-        self.raw.get_or_init(|| todo!())
+        self.raw
+            .get_or_init(|| panic!("legacy Block cannot be converted to a raw block"))
     }
 
     #[inline]
@@ -280,7 +281,7 @@ impl BlockExt for Block {
     }
 
     fn is_null(&self, row: usize, col: usize) -> bool {
-        todo!()
+        panic!("BlockExt::is_null is not implemented for the legacy Block")
     }
 
     unsafe fn cell_unchecked(&self, row: usize, col: usize) -> (&Field, BorrowedValue) {
@@ -291,7 +292,7 @@ impl BlockExt for Block {
     }
 
     unsafe fn get_col_unchecked(&self, col: usize) -> super::BorrowedColumn {
-        todo!()
+        panic!("BlockExt::get_col_unchecked is not implemented for the legacy Block")
     }
 }
 

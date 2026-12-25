@@ -60,10 +60,9 @@ fn murmur_hash3_32(key: &[u8]) -> u32 {
     const C2: u32 = 0x1b873593;
 
     let mut h1: u32 = 0x12345678;
-    let mut blocks = key.chunks_exact(4);
-    for block in blocks.by_ref() {
-        assert!(block.len() == 4);
-        let mut k1 = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+    let (blocks, tail) = key.as_chunks::<4>();
+    for block in blocks {
+        let mut k1 = u32::from_le_bytes(*block);
         k1 = k1.wrapping_mul(C1);
         k1 = k1.rotate_left(15);
         k1 = k1.wrapping_mul(C2);
@@ -75,7 +74,6 @@ fn murmur_hash3_32(key: &[u8]) -> u32 {
     }
 
     let mut k1 = 0u32;
-    let tail = blocks.remainder();
     for (i, &b) in tail.iter().enumerate() {
         k1 ^= (b as u32) << (i * 8);
     }

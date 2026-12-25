@@ -531,7 +531,7 @@ impl WsResultSetTrait for WsSchemalessResultSet {
         0
     }
     fn tmq_get_offset(&self) -> Offset {
-        todo!()
+        panic!("query result set does not have a TMQ offset")
     }
 
     fn precision(&self) -> Precision {
@@ -754,7 +754,7 @@ impl WsResultSetTrait for WsSqlResultSet {
         std::ptr::null()
     }
     fn tmq_get_offset(&self) -> Offset {
-        todo!()
+        panic!("query result set does not have a TMQ offset")
     }
     fn tmq_get_vgroup_offset(&self) -> i64 {
         0
@@ -2045,11 +2045,17 @@ mod tests {
                             ))
                             .unwrap()
                         ),
-                        Ty::VarBinary => todo!(),
-                        Ty::Decimal => todo!(),
-                        Ty::Blob => todo!(),
-                        Ty::MediumBlob => todo!(),
-                        _ => todo!(),
+                        Ty::VarBinary => {
+                            panic!("printing VarBinary values is not supported in this test")
+                        }
+                        Ty::Decimal => {
+                            panic!("printing Decimal values is not supported in this test")
+                        }
+                        Ty::Blob => panic!("printing Blob values is not supported in this test"),
+                        Ty::MediumBlob => {
+                            panic!("printing MediumBlob values is not supported in this test")
+                        }
+                        ty => panic!("printing {ty} values is not supported in this test"),
                     }
                 }
             }
@@ -2260,11 +2266,17 @@ mod tests {
                             ))
                             .unwrap()
                         ),
-                        Ty::VarBinary => todo!(),
-                        Ty::Decimal => todo!(),
-                        Ty::Blob => todo!(),
-                        Ty::MediumBlob => todo!(),
-                        _ => todo!(),
+                        Ty::VarBinary => {
+                            panic!("printing VarBinary values is not supported in this test")
+                        }
+                        Ty::Decimal => {
+                            panic!("printing Decimal values is not supported in this test")
+                        }
+                        Ty::Blob => panic!("printing Blob values is not supported in this test"),
+                        Ty::MediumBlob => {
+                            panic!("printing MediumBlob values is not supported in this test")
+                        }
+                        ty => panic!("printing {ty} values is not supported in this test"),
                     }
                 }
 

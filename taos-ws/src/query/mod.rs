@@ -20,7 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 pub(crate) use asyn::WsTaos;
 pub use asyn::{Error, ResultSet};
@@ -44,12 +44,24 @@ pub(crate) mod messages;
 pub struct Taos {
     pub(crate) builder: TaosBuilder,
     pub(crate) client: Arc<WsTaos>,
+    message_cache: Weak<conn::MessageCache>,
 }
 
 impl Taos {
     pub(super) async fn from_builder(builder: TaosBuilder) -> RawResult<Self> {
-        let client = WsTaos::from_builder(&builder).await?;
-        Ok(Self { builder, client })
+        let message_cache = Arc::new(conn::MessageCache::default());
+        let client = WsTaos::from_builder(&builder, message_cache.clone()).await?;
+        Ok(Self {
+            builder,
+            client,
+            message_cache: Arc::downgrade(&message_cache),
+        })
+    }
+
+    pub(super) fn has_cached_requests(&self) -> bool {
+        self.message_cache
+            .upgrade()
+            .is_some_and(|cache| !cache.is_empty())
     }
 
     pub fn version(&self) -> FastStr {
@@ -527,11 +539,17 @@ mod tests {
             }
         });
 
-        let (_, server) =
-            warp::serve(routes).bind_with_graceful_shutdown(([127, 0, 0, 1], 9981), async move {
+        let listener =
+            tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 9981)))
+                .await
+                .expect("failed to bind to address");
+        let server = warp::serve(routes)
+            .incoming(listener)
+            .graceful(async move {
                 let _ = close_rx.recv().await;
                 debug!("Shutting down...");
-            });
+            })
+            .run();
 
         server.await;
         let _ = query_rx.await;

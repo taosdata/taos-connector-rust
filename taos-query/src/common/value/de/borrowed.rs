@@ -83,7 +83,7 @@ impl<'de, 'b: 'de> de::VariantAccess<'de> for EnumValueDeserializer<'b> {
     where
         V: Visitor<'de>,
     {
-        todo!()
+        panic!("tuple variant is not supported for BorrowedValue")
     }
 
     fn struct_variant<V>(
@@ -94,7 +94,7 @@ impl<'de, 'b: 'de> de::VariantAccess<'de> for EnumValueDeserializer<'b> {
     where
         V: Visitor<'de>,
     {
-        todo!()
+        panic!("struct variant is not supported for BorrowedValue")
     }
 }
 
@@ -120,7 +120,7 @@ impl<'de> serde::de::EnumAccess<'de> for EnumTimestampDeserializer<'_> {
                 seed.deserialize("Nanoseconds".into_deserializer())?,
                 VariantTimestampDeserializer { value: *v },
             )),
-            _ => todo!(),
+            v => panic!("expect timestamp value, but got {}", v.ty()),
         }
     }
 }
@@ -351,7 +351,10 @@ impl<'de> serde::de::Deserializer<'de> for BorrowedValue<'de> {
                 };
                 bytes.into_deserializer().deserialize_seq(visitor)
             }
-            _ => todo!(),
+            v => panic!(
+                "sequence deserialization is not supported for {} value",
+                v.ty()
+            ),
         }
     }
 

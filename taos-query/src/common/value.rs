@@ -83,7 +83,7 @@ macro_rules! borrowed_value_to_native {
             BorrowedValue::Json(v) => serde_json::from_slice(&v).ok(),
             BorrowedValue::Decimal(v) => v.as_bigdecimal().to_i128().map(|v| v as _),
             BorrowedValue::Decimal64(v) => v.as_bigdecimal().to_i64().map(|v| v as _),
-            _ => todo!(),
+            _ => panic!("cannot convert {} value to a native numeric type", $v.ty()),
         }
     }};
 }
@@ -110,7 +110,7 @@ macro_rules! borrowed_value_to_float {
             BorrowedValue::Json(v) => serde_json::from_slice(&v).ok(),
             BorrowedValue::Decimal(v) => v.as_bigdecimal().to_f64().map(|v| v as _),
             BorrowedValue::Decimal64(v) => v.as_bigdecimal().to_f64().map(|v| v as _),
-            _ => todo!(),
+            _ => panic!("cannot convert {} value to a native float type", $v.ty()),
         }
     }};
 }
@@ -265,7 +265,7 @@ impl BorrowedValue<'_> {
             Decimal(v) => Value::Decimal(v.as_bigdecimal()),
             Decimal64(v) => Value::Decimal64(v.as_bigdecimal()),
             Blob(v) => Value::Blob(Bytes::copy_from_slice(v.as_ref())),
-            MediumBlob(_) => todo!(),
+            MediumBlob(_) => panic!("cannot convert MediumBlob to Value"),
             Geometry(v) => Value::Geometry(Bytes::copy_from_slice(v.as_ref())),
         }
     }
@@ -325,7 +325,7 @@ impl BorrowedValue<'_> {
             Decimal(v) => Value::Decimal(v.as_bigdecimal()),
             Decimal64(v) => Value::Decimal64(v.as_bigdecimal()),
             Blob(v) => Value::Blob(Bytes::from(v.into_owned())),
-            MediumBlob(_) => todo!(),
+            MediumBlob(_) => panic!("cannot convert MediumBlob to Value"),
             Geometry(v) => Value::Geometry(Bytes::from(v.into_owned())),
         }
     }
@@ -357,7 +357,7 @@ impl BorrowedValue<'_> {
             BorrowedValue::UBigInt(v) => Some(*v != 0),
             BorrowedValue::Decimal(v) => Some(v.as_bigdecimal() > bigdecimal::BigDecimal::zero()),
             BorrowedValue::Decimal64(v) => Some(v.as_bigdecimal() > bigdecimal::BigDecimal::zero()),
-            _ => todo!(),
+            _ => panic!("Unsupported conversion from {} to bool", self.ty()),
         }
     }
 
@@ -421,7 +421,7 @@ impl BorrowedValue<'_> {
             BorrowedValue::Json(v) => Some(unsafe { std::str::from_utf8_unchecked(v) }.into()),
             BorrowedValue::Decimal(v) => Some(v.to_string().into()),
             BorrowedValue::Decimal64(v) => Some(v.to_string().into()),
-            _ => todo!(),
+            _ => panic!("Unsupported conversion from {} to string", self.ty()),
         }
     }
 
@@ -466,7 +466,7 @@ impl Display for BorrowedValue<'_> {
             VarBinary(v) | Geometry(v) | Blob(v) => f.write_fmt(format_args!("{:?}", v.to_vec())),
             Decimal(v) => f.write_fmt(format_args!("{v}")),
             Decimal64(v) => f.write_fmt(format_args!("{v}")),
-            MediumBlob(_) => todo!(),
+            MediumBlob(_) => panic!("display for MediumBlob is not supported"),
         }
     }
 }
@@ -520,7 +520,7 @@ impl Display for Value {
             Json(v) => f.write_fmt(format_args!("{v}")),
             VarBinary(v) | Geometry(v) | Blob(v) => f.write_fmt(format_args!("{:?}", v.to_vec())),
             Decimal(v) | Decimal64(v) => f.write_fmt(format_args!("{v}")),
-            MediumBlob(_) => todo!(),
+            MediumBlob(_) => panic!("display for MediumBlob is not supported"),
         }
     }
 }
@@ -659,7 +659,7 @@ impl Value {
         match self {
             Null(_) => Ok(String::new()),
             Bool(v) => Ok(format!("{v}")),
-            VarChar(v) | NChar(v) => Ok(v.to_string()),
+            VarChar(v) | NChar(v) => Ok(v.clone()),
             Json(v) => Ok(v.to_string()),
             TinyInt(v) => Ok(format!("{v}")),
             SmallInt(v) => Ok(format!("{v}")),
@@ -695,10 +695,10 @@ impl Value {
                 .map_or(serde_json::Value::Null, serde_json::Value::Number),
             Double(v) => serde_json::Number::from_f64(*v)
                 .map_or(serde_json::Value::Null, serde_json::Value::Number),
-            VarChar(v) => serde_json::Value::String(v.to_string()),
+            VarChar(v) => serde_json::Value::String(v.clone()),
             Timestamp(v) => serde_json::Value::Number(serde_json::Number::from(v.as_raw_i64())),
             Json(v) => v.clone(),
-            NChar(str) => serde_json::Value::String(str.to_string()),
+            NChar(str) => serde_json::Value::String(str.clone()),
             Decimal(v) | Decimal64(v) => serde_json::Value::String(format!("{v}")),
             Blob(v) | MediumBlob(v) | VarBinary(v) | Geometry(v) => {
                 serde_json::Value::String(format!("{:?}", v.to_vec()))
