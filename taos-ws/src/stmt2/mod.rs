@@ -550,7 +550,7 @@ impl Stmt2Inner {
                 self._exec(generate_req_id(), true).await?;
             }
 
-            self.client.send_only(req).await?;
+            self.client.replay_stmt2(req).await?;
         } else {
             self._init_with_options(
                 generate_req_id(),

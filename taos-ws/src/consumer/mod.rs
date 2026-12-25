@@ -540,6 +540,9 @@ impl Consumer {
             let now = tokio::time::Instant::now();
             let remaining = deadline.map(|deadline| deadline.saturating_duration_since(now));
             let exhausted = match remaining {
+                Some(remaining) if polled && final_budget >= Duration::from_millis(1) => {
+                    remaining.saturating_sub(final_budget).as_millis() == 0
+                }
                 Some(remaining) if polled => remaining <= final_budget,
                 Some(remaining) => remaining.is_zero() && !timeout.is_zero(),
                 None => false,
@@ -4957,6 +4960,41 @@ mod tests {
             "a 500ms empty poll must not fan out into multiple requests"
         );
         assert!(started.elapsed() >= Duration::from_millis(400));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_short_empty_poll_accounts_for_millisecond_rounding() {
+        let builder = TaosBuilder::from_dsn("ws://short-poll.example:6041").unwrap();
+        let (mut consumer, poll_writer) =
+            build_mock_consumer_with_poll_sender(builder, tmq_conf(None), vec![]);
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender
+            .try_send(WsMessage::Raw(super::Message::Close(None)))
+            .unwrap();
+        consumer.sender.sender = sender;
+
+        let mut poll = std::pin::pin!(consumer.poll_timeout(Duration::from_millis(500)));
+        assert!(futures::poll!(poll.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_micros(100)).await;
+        assert!(matches!(receiver.try_recv(), Ok(WsMessage::Raw(_))));
+        assert!(futures::poll!(poll.as_mut()).is_pending());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WsMessage::Command(TmqSend::Poll {
+                blocking_time: 449,
+                ..
+            }))
+        ));
+
+        tokio::time::advance(Duration::from_millis(449)).await;
+        poll_writer
+            .send(Ok(TmqRecvData::Poll(TmqPoll::default())))
+            .unwrap();
+        assert!(matches!(
+            futures::poll!(poll.as_mut()),
+            std::task::Poll::Ready(Ok(None))
+        ));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]

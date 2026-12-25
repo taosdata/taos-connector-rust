@@ -20,6 +20,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use faststr::FastStr;
@@ -151,6 +153,20 @@ pub enum WsSend {
 }
 
 impl WsSend {
+    pub(crate) fn should_cache(&self) -> bool {
+        match self {
+            Self::Insert { .. }
+            | Self::Query { .. }
+            | Self::CheckServerStatus { .. }
+            | Self::OptionsConnection { .. } => true,
+            Self::Binary(bytes) => {
+                let action = unsafe { *(bytes.as_ptr().offset(16) as *const u64) };
+                matches!(action, 4 | 5 | 6 | 10)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn req_id(&self) -> ReqId {
         match self {
             WsSend::Conn { req_id, .. }
@@ -456,9 +472,46 @@ pub trait ToMessage: Serialize {
 
 impl ToMessage for WsSend {}
 
+#[repr(u8)]
+enum SendState {
+    Queued,
+    Claimed,
+    Cancelled,
+}
+
+#[derive(Debug)]
+pub struct RequestSendState(AtomicU8);
+
+impl RequestSendState {
+    pub(super) fn queued() -> Self {
+        Self(AtomicU8::new(SendState::Queued as u8))
+    }
+
+    fn try_claim(&self) -> bool {
+        self.0
+            .compare_exchange(
+                SendState::Queued as u8,
+                SendState::Claimed as u8,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    pub(super) fn is_claimed(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == SendState::Claimed as u8
+    }
+
+    pub(super) fn cancel(&self) {
+        self.0.store(SendState::Cancelled as u8, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 pub enum WsMessage {
     Command(WsSend),
+    Request(WsSend, Arc<RequestSendState>),
+    Stmt2Replay(WsSend, Arc<RequestSendState>),
     Raw(Message),
 }
 
@@ -466,14 +519,18 @@ impl WsMessage {
     pub(crate) fn req_id(&self) -> ReqId {
         match self {
             WsMessage::Raw(_) => generate_req_id(),
-            WsMessage::Command(ws_send) => ws_send.req_id(),
+            WsMessage::Command(ws_send)
+            | WsMessage::Request(ws_send, _)
+            | WsMessage::Stmt2Replay(ws_send, _) => ws_send.req_id(),
         }
     }
 
     pub(crate) fn into_message(self) -> Message {
         match self {
             WsMessage::Raw(message) => message,
-            WsMessage::Command(ws_send) => match ws_send {
+            WsMessage::Command(ws_send)
+            | WsMessage::Request(ws_send, _)
+            | WsMessage::Stmt2Replay(ws_send, _) => match ws_send {
                 WsSend::Binary(bytes) => Message::Binary(bytes),
                 _ => ws_send.to_msg(),
             },
@@ -483,24 +540,28 @@ impl WsMessage {
     pub(crate) fn should_cache(&self) -> bool {
         match self {
             WsMessage::Raw(_) => false,
-            WsMessage::Command(ws_send) => match ws_send {
-                WsSend::Insert { .. }
-                | WsSend::Query { .. }
-                | WsSend::CheckServerStatus { .. }
-                | WsSend::OptionsConnection { .. } => true,
-                WsSend::Binary(bytes) => {
-                    let action = unsafe { *(bytes.as_ptr().offset(16) as *const u64) };
-                    matches!(action, 4 | 5 | 6 | 10)
-                }
-                _ => false,
-            },
+            WsMessage::Command(ws_send)
+            | WsMessage::Request(ws_send, _)
+            | WsMessage::Stmt2Replay(ws_send, _) => ws_send.should_cache(),
+        }
+    }
+
+    pub(crate) fn try_start_send(&self) -> bool {
+        match self {
+            WsMessage::Request(_, send_state) => send_state.try_claim(),
+            WsMessage::Stmt2Replay(_, send_state) => {
+                let _ = send_state.try_claim();
+                true
+            }
+            _ => true,
         }
     }
 
     pub(crate) fn is_stmt2(&self) -> bool {
         match self {
             WsMessage::Raw(_) => false,
-            WsMessage::Command(ws_send) => match ws_send {
+            WsMessage::Stmt2Replay(_, _) => true,
+            WsMessage::Command(ws_send) | WsMessage::Request(ws_send, _) => match ws_send {
                 WsSend::Stmt2Init { .. }
                 | WsSend::Stmt2Prepare { .. }
                 | WsSend::Stmt2Exec { .. }
@@ -517,8 +578,10 @@ impl WsMessage {
 
     pub(crate) fn is_stmt2_close(&self) -> bool {
         match self {
-            WsMessage::Raw(_) => false,
-            WsMessage::Command(ws_send) => matches!(ws_send, WsSend::Stmt2Close { .. }),
+            WsMessage::Raw(_) | WsMessage::Stmt2Replay(_, _) => false,
+            WsMessage::Command(ws_send) | WsMessage::Request(ws_send, _) => {
+                matches!(ws_send, WsSend::Stmt2Close { .. })
+            }
         }
     }
 }

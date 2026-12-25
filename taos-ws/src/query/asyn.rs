@@ -57,9 +57,39 @@ use super::messages::*;
 use super::TaosBuilder;
 
 type QueryChannelSender = oneshot::Sender<RawResult<WsRecvData>>;
-type QueryInner = scc::HashMap<ReqId, QueryChannelSender>;
+type QueryInner = scc::HashMap<ReqId, QueryWaiter>;
 type QueryAgent = Arc<QueryInner>;
 type QueryResMapper = scc::HashMap<ResId, ReqId>;
+
+#[derive(Debug)]
+pub(super) struct QueryWaiter {
+    sender: QueryChannelSender,
+    pub(super) survives_reconnect: bool,
+    send_state: Arc<RequestSendState>,
+}
+
+impl QueryWaiter {
+    pub(super) fn new(sender: QueryChannelSender, survives_reconnect: bool) -> Self {
+        Self {
+            sender,
+            survives_reconnect,
+            send_state: Arc::new(RequestSendState::queued()),
+        }
+    }
+
+    pub(super) fn is_claimed(&self) -> bool {
+        self.send_state.is_claimed()
+    }
+
+    pub(super) fn send(self, result: RawResult<WsRecvData>) -> Result<(), RawResult<WsRecvData>> {
+        self.sender.send(result)
+    }
+
+    pub(super) fn fail(self, error: RawError) {
+        self.send_state.cancel();
+        let _ = self.send(Err(error));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnState {
@@ -413,8 +443,16 @@ impl WsTaos {
         self.sender.send_recv(req).await
     }
 
-    pub(crate) async fn send_only(&self, req: WsSend) -> RawResult<()> {
-        self.sender.send_only(req).await
+    pub(crate) async fn replay_stmt2(&self, req: WsSend) -> RawResult<()> {
+        let send_state = self
+            .sender
+            .queries
+            .read_sync(&req.req_id(), |_, waiter| waiter.send_state.clone());
+        let message = match send_state {
+            Some(send_state) => WsMessage::Stmt2Replay(req, send_state),
+            None => WsMessage::Command(req),
+        };
+        self.sender.send_only(message).await
     }
 
     pub(crate) fn insert_stmt2(&self, stmt2: Arc<Stmt2Inner>) {
@@ -1046,16 +1084,26 @@ impl WsQuerySender {
     async fn send_recv(&self, message: WsSend) -> RawResult<WsRecvData> {
         let req_id = message.req_id();
         let (data_tx, data_rx) = oneshot::channel();
+        // Retain cacheable requests across reconnect even before the sender caches them.
+        let waiter = QueryWaiter::new(data_tx, message.should_cache());
+        let send_state = waiter.send_state.clone();
         tokio::select! {
             biased;
             _ = self.close_token.cancelled() => {
                 return Err(connection_closed_error("send_recv while registering waiter"));
             }
-            _ = self.queries.insert_async(req_id, data_tx) => {}
+            result = self.queries.insert_async(req_id, waiter) => {
+                if result.is_err() {
+                    return Err(RawError::from_string(format!("request 0x{req_id:x} already pending")));
+                }
+            }
         }
 
         let cleanup = || {
-            let res = self.queries.remove_sync(&req_id);
+            send_state.cancel();
+            let res = self.queries.remove_if_sync(&req_id, |waiter| {
+                Arc::ptr_eq(&waiter.send_state, &send_state)
+            });
             tracing::trace!("send_recv, clean up queries, req_id: 0x{req_id:x}, res: {res:?}");
         };
         let _cleanup_queries = CleanUp { f: Some(cleanup) };
@@ -1095,7 +1143,7 @@ impl WsQuerySender {
             }
             result = timeout(
                 WRITE_TIMEOUT,
-                self.sender.send_async(WsMessage::Command(message)),
+                self.sender.send_async(WsMessage::Request(message, send_state.clone())),
             ) => {
                 result
                     .map_err(|e| {
@@ -1138,7 +1186,7 @@ impl WsQuerySender {
         Ok(data)
     }
 
-    async fn send_only(&self, message: WsSend) -> RawResult<()> {
+    async fn send_only(&self, message: WsMessage) -> RawResult<()> {
         let req_id = message.req_id();
         tracing::trace!("send_only, req_id: 0x{req_id:x}, message: {message:?}");
         tokio::select! {
@@ -1148,7 +1196,7 @@ impl WsQuerySender {
             }
             result = timeout(
                 WRITE_TIMEOUT,
-                self.sender.send_async(WsMessage::Command(message)),
+                self.sender.send_async(message),
             ) => {
                 result
                     .map_err(|e| {
@@ -1177,7 +1225,7 @@ impl WsQuerySender {
 
         for req_id in req_ids {
             if let Some((_, sender)) = self.queries.remove_sync(&req_id) {
-                let _ = sender.send(Err(connection_closed_error(context)));
+                sender.fail(connection_closed_error(context));
             }
         }
     }
@@ -1373,7 +1421,10 @@ impl ResultSet {
         if let Some((_, req_id)) = self.sender.results.remove_async(&self.args.id).await {
             let _ = self.sender.queries.remove_async(&req_id).await;
         }
-        let _ = self.sender.send_only(WsSend::FreeResult(self.args)).await;
+        let _ = self
+            .sender
+            .send_only(WsMessage::Command(WsSend::FreeResult(self.args)))
+            .await;
     }
 
     pub fn affected_rows64(&self) -> i64 {
@@ -1495,7 +1546,9 @@ impl Drop for ResultSet {
 
         let clean = move || {
             if let Some((_, req_id)) = query_sender.results.remove_sync(&args.id) {
-                query_sender.queries.remove_sync(&req_id);
+                if let Some((_, waiter)) = query_sender.queries.remove_sync(&req_id) {
+                    waiter.send_state.cancel();
+                }
             }
             if let Some(blocks_rx) = blocks_rx {
                 drop(blocks_rx);
@@ -2022,7 +2075,10 @@ mod tests {
             close_token: CancellationToken::new(),
         };
         let (locked_sender, _locked_receiver) = oneshot::channel();
-        query_sender.queries.insert_sync(0, locked_sender).unwrap();
+        query_sender
+            .queries
+            .insert_sync(0, QueryWaiter::new(locked_sender, true))
+            .unwrap();
         let locked_entry = query_sender.queries.entry_sync(0);
 
         let pending_sender = query_sender.clone();
@@ -2045,6 +2101,176 @@ mod tests {
         let error = result.expect_err("waiter registration must fail on close");
         assert_eq!(error.code(), WS_ERROR_NO::CONN_CLOSED.as_code());
         drop(locked_entry);
+    }
+
+    #[tokio::test]
+    async fn test_late_sql_response_does_not_complete_queued_request() {
+        use serde_json::{json, Value};
+
+        use crate::query::conn::{parse_message, MessageCache};
+
+        let (message_sender, message_reader) = flume::bounded(1);
+        let query_sender = WsQuerySender {
+            version_info: VersionInfo::new("3.3.1.0"),
+            req_id: Arc::default(),
+            results: Arc::default(),
+            sender: message_sender,
+            queries: Arc::default(),
+            read_timeout: Duration::from_secs(1),
+            close_token: CancellationToken::new(),
+        };
+        let cache = Arc::new(MessageCache::default());
+        let req_id = 42;
+        let response = |affected_rows| {
+            Message::Text(
+                json!({
+                    "code": 0,
+                    "message": "",
+                    "action": "query",
+                    "req_id": req_id,
+                    "affected_rows": affected_rows,
+                })
+                .to_string(),
+            )
+        };
+
+        let mut first = Box::pin(query_sender.send_recv(WsSend::Query {
+            req_id,
+            sql: "insert into t values (now, 1)".to_string(),
+        }));
+        assert!(futures::poll!(&mut first).is_pending());
+        let first_message = message_reader.try_recv().unwrap();
+        assert!(first_message.try_start_send());
+        drop(first);
+
+        let sql = "insert into t values (now, 2) (now, 3)";
+        let mut second = Box::pin(query_sender.send_recv(WsSend::Query {
+            req_id,
+            sql: sql.to_string(),
+        }));
+        assert!(futures::poll!(&mut second).is_pending());
+
+        parse_message(response(1), query_sender.clone(), cache.clone());
+        assert!(futures::poll!(&mut second).is_pending());
+
+        let second_message = message_reader.try_recv().unwrap();
+        assert!(second_message.try_start_send());
+        let message: Value =
+            serde_json::from_str(second_message.into_message().to_text().unwrap()).unwrap();
+        assert_eq!(message["args"]["sql"], sql);
+        assert_eq!(message["args"]["req_id"], req_id);
+
+        parse_message(response(2), query_sender.clone(), cache);
+        let WsRecvData::Query(result) = second.await.unwrap() else {
+            panic!("expected SQL response");
+        };
+        assert_eq!(result.affected_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn test_stmt2_exec_replay_delivers_original_response() -> anyhow::Result<()> {
+        use serde_json::{json, Value};
+        use taos_query::stmt2::Stmt2AsyncBindable;
+
+        use crate::query::conn::{parse_message, MessageCache};
+        use crate::Stmt2;
+
+        let (message_sender, message_reader) = flume::bounded(1);
+        let query_sender = WsQuerySender {
+            version_info: VersionInfo::new("3.3.8.0"),
+            req_id: Arc::default(),
+            results: Arc::default(),
+            sender: message_sender,
+            queries: Arc::default(),
+            read_timeout: Duration::from_secs(1),
+            close_token: CancellationToken::new(),
+        };
+        let builder = Arc::new(TaosBuilder::from_dsn("ws://127.0.0.1:6041")?);
+        let client = Arc::new(WsTaos {
+            conn_id: 0,
+            close_token: query_sender.close_token.clone(),
+            sender: query_sender.clone(),
+            tz: builder.tz,
+            builder,
+            stmt2s: Arc::default(),
+            state: Arc::new(AtomicUsize::new(ConnState::Connected as usize)),
+            notify: Arc::default(),
+            recover_token: Arc::default(),
+            recover_handle: Arc::default(),
+        });
+        let cache = Arc::new(MessageCache::default());
+        let reply = |request: WsMessage, action: &str, stmt_id, affected| {
+            assert!(request.try_start_send());
+            let req_id = request.req_id();
+            let message: Value =
+                serde_json::from_str(request.into_message().to_text().unwrap()).unwrap();
+            assert_eq!(message["action"], action);
+            parse_message(
+                Message::Text(
+                    json!({
+                        "code": 0,
+                        "message": "",
+                        "action": action,
+                        "req_id": req_id,
+                        "stmt_id": stmt_id,
+                        "is_insert": true,
+                        "affected": affected,
+                    })
+                    .to_string(),
+                ),
+                query_sender.clone(),
+                cache.clone(),
+            );
+            message
+        };
+
+        let mut stmt = Stmt2::new(client.clone());
+        {
+            let mut init = Box::pin(stmt.init_with_options(1, true, false));
+            assert!(futures::poll!(&mut init).is_pending());
+            reply(message_reader.try_recv()?, "stmt2_init", 10, 0);
+            init.await?;
+        }
+        {
+            let mut prepare = Box::pin(stmt.prepare("insert into t values (now, 1)"));
+            assert!(futures::poll!(&mut prepare).is_pending());
+            reply(message_reader.try_recv()?, "stmt2_prepare", 10, 0);
+            prepare.await?;
+        }
+
+        for (original_claimed, backup_stmt_id) in [(false, 20), (true, 30)] {
+            let mut exec = Box::pin(stmt.exec());
+            assert!(futures::poll!(&mut exec).is_pending());
+            let original = message_reader.try_recv()?;
+            let req_id = original.req_id();
+            if original_claimed {
+                assert!(original.try_start_send());
+            }
+            drop(original);
+
+            client.set_state(ConnState::Reconnecting);
+            let mut recover = Box::pin(client._recover_stmt2());
+            assert!(futures::poll!(&mut recover).is_pending());
+            reply(message_reader.try_recv()?, "stmt2_init", backup_stmt_id, 0);
+            assert!(futures::poll!(&mut recover).is_pending());
+            reply(
+                message_reader.try_recv()?,
+                "stmt2_prepare",
+                backup_stmt_id,
+                0,
+            );
+            recover.await;
+
+            let replay = message_reader.try_recv()?;
+            assert_eq!(replay.req_id(), req_id);
+            let message = reply(replay, "stmt2_exec", backup_stmt_id, 2);
+            assert_eq!(message["args"]["stmt_id"], backup_stmt_id);
+            assert_eq!(exec.await?, 2);
+            client.set_state(ConnState::Connected);
+        }
+        assert_eq!(stmt.affected_rows(), 4);
+        client.set_state(ConnState::Disconnected);
+        Ok(())
     }
 
     #[tokio::test]
@@ -2071,10 +2297,10 @@ mod tests {
         let pending_sender = query_sender.clone();
         let send_handle = tokio::spawn(async move {
             pending_sender
-                .send_only(WsSend::Query {
+                .send_only(WsMessage::Command(WsSend::Query {
                     req_id: 2,
                     sql: "select 2".to_string(),
-                })
+                }))
                 .await
         });
 
@@ -2339,7 +2565,7 @@ mod tests {
             .recv_async()
             .await
             .expect("fetch request must be queued");
-        let WsMessage::Command(WsSend::Fetch(args)) = message else {
+        let WsMessage::Request(WsSend::Fetch(args), _) = message else {
             panic!("unexpected fetch message");
         };
         let (_, response_sender) = query_sender
@@ -2407,7 +2633,7 @@ mod tests {
             .recv_async()
             .await
             .expect("fetch request must be queued");
-        let WsMessage::Command(WsSend::Binary(bytes)) = message else {
+        let WsMessage::Request(WsSend::Binary(bytes), _) = message else {
             panic!("unexpected fetch message");
         };
         let req_id = LittleEndian::read_u64(&bytes[..8]);
@@ -2581,7 +2807,7 @@ mod tests {
         query_sender.results.insert_sync(0, 7).unwrap();
         query_sender
             .queries
-            .insert_sync(7, response_sender)
+            .insert_sync(7, QueryWaiter::new(response_sender, false))
             .map_err(|_| ())
             .unwrap();
 

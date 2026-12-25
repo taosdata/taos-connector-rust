@@ -266,7 +266,7 @@ pub(super) async fn run(
             .await;
             let recovered_stmt2_req_ids = taos.stmt2_req_ids().await;
             stmt2_req_ids.extend(recovered_stmt2_req_ids);
-            cleanup_after_reconnect(query_sender.clone(), &cache, stmt2_req_ids);
+            cleanup_after_reconnect(query_sender.clone(), stmt2_req_ids);
             if !taos.clone().recover_stmt2().await {
                 taos.set_state(ConnState::Connected);
             }
@@ -327,6 +327,9 @@ async fn send_messages(
             message = message_reader.recv_async() => {
                 match message {
                     Ok(message) => {
+                        if !message.try_start_send() {
+                            continue;
+                        }
                         let req_id = message.req_id();
                         let should_cache = message.should_cache();
                         let message = message.into_message();
@@ -458,7 +461,11 @@ async fn handle_messages(
     }
 }
 
-fn parse_message(message: Message, query_sender: WsQuerySender, cache: Arc<MessageCache>) {
+pub(super) fn parse_message(
+    message: Message,
+    query_sender: WsQuerySender,
+    cache: Arc<MessageCache>,
+) {
     match message {
         Message::Text(text) => parse_text_message(text, query_sender, &cache),
         Message::Binary(data) => parse_binary_message(data, query_sender, cache),
@@ -500,15 +507,7 @@ fn parse_text_message(text: String, query_sender: WsQuerySender, cache: &Message
         | WsRecvData::Block { .. }
         | WsRecvData::BlockNew { .. }
         | WsRecvData::BlockV2 { .. } => unreachable!("unexpected data type: {:?}", data),
-        _ => {
-            if let Some((_, sender)) = query_sender.queries.remove_sync(&req_id) {
-                if let Err(err) = sender.send(ok.map(|_| data)) {
-                    tracing::warn!("failed to send data, req_id: 0x{req_id:x}, err: {err:?}");
-                }
-            } else {
-                tracing::warn!("no sender found for req_id: 0x{req_id:x}, the message may be lost");
-            }
-        }
+        _ => deliver_response(&query_sender, req_id, ok.map(|_| data)),
     }
 }
 
@@ -566,7 +565,9 @@ fn parse_binary_message(data: Vec<u8>, query_sender: WsQuerySender, cache: Arc<M
             )
         } else {
             let res_id = slice.read_u64().unwrap();
-            if let Some((_, req_id)) = query_sender.results.remove_sync(&res_id) {
+            // send_recv removes this mapping on exit. Keep it if a late response
+            // arrives before the current FetchBlock request is claimed.
+            if let Some(req_id) = query_sender.results.read_sync(&res_id, |_, req_id| *req_id) {
                 cache.remove(&req_id);
 
                 let data = if is_v3 {
@@ -588,14 +589,30 @@ fn parse_binary_message(data: Vec<u8>, query_sender: WsQuerySender, cache: Arc<M
             }
         };
 
-        if let Some((_, sender)) = query_sender.queries.remove_sync(&req_id) {
-            if let Err(err) = sender.send(Ok(data)) {
-                tracing::warn!("failed to send data, req_id: 0x{req_id:x}, err: {err:?}");
-            }
-        } else {
-            tracing::warn!("no sender found for req_id: 0x{req_id:x}, the message may be lost");
-        }
+        deliver_response(&query_sender, req_id, Ok(data));
     });
+}
+
+fn deliver_response(
+    query_sender: &WsQuerySender,
+    req_id: ReqId,
+    response: Result<WsRecvData, RawError>,
+) {
+    let mut found_waiter = false;
+    let sender = query_sender.queries.remove_if_sync(&req_id, |waiter| {
+        found_waiter = true;
+        waiter.is_claimed()
+    });
+
+    if let Some((_, sender)) = sender {
+        if let Err(err) = sender.send(response) {
+            tracing::warn!("failed to send data, req_id: 0x{req_id:x}, err: {err:?}");
+        }
+    } else if found_waiter {
+        tracing::debug!("ignoring response without an active send claim, req_id: 0x{req_id:x}");
+    } else {
+        tracing::warn!("no sender found for req_id: 0x{req_id:x}, the message may be lost");
+    }
 }
 
 fn is_disconnect_error(err: &Error) -> bool {
@@ -616,15 +633,11 @@ fn cleanup_after_disconnect(query_sender: WsQuerySender) {
     query_sender.close("disconnect");
 }
 
-fn cleanup_after_reconnect(
-    query_sender: WsQuerySender,
-    cache: &MessageCache,
-    stmt2_req_ids: Vec<ReqId>,
-) {
+fn cleanup_after_reconnect(query_sender: WsQuerySender, stmt2_req_ids: Vec<ReqId>) {
     let mut req_ids = HashSet::new();
 
-    query_sender.queries.iter_sync(|req_id, _| {
-        if !cache.req_to_msg.contains_sync(req_id) && !stmt2_req_ids.contains(req_id) {
+    query_sender.queries.iter_sync(|req_id, waiter| {
+        if !waiter.survives_reconnect && !stmt2_req_ids.contains(req_id) {
             req_ids.insert(*req_id);
         }
         true
@@ -639,8 +652,10 @@ fn cleanup_after_reconnect(
 
     for req_id in req_ids {
         if let Some((_, sender)) = query_sender.queries.remove_sync(&req_id) {
-            let _ = sender.send(Err(RawError::from_code(WS_ERROR_NO::CONN_CLOSED.as_code())
-                .context("WebSocket connection is closed (reconnect)")));
+            sender.fail(
+                RawError::from_code(WS_ERROR_NO::CONN_CLOSED.as_code())
+                    .context("WebSocket connection is closed (reconnect)"),
+            );
         }
     }
 }
@@ -709,15 +724,13 @@ mod tests {
     use warp::ws::Message;
     use warp::Filter;
 
-    use crate::query::asyn::WS_ERROR_NO;
+    use crate::query::asyn::{ConnState, QueryWaiter, WS_ERROR_NO};
     use crate::query::messages::{WsMessage, WsSend};
     use crate::query::ConnOption;
     use crate::{TaosBuilder, WS_PATH};
 
     #[tokio::test]
     async fn test_validate_pooled_connection_uses_websocket_state() -> anyhow::Result<()> {
-        use crate::query::asyn::ConnState;
-
         let connections = Arc::new(AtomicUsize::new(0));
         let disconnect = tokio_util::sync::CancellationToken::new();
         let routes = warp::path(WS_PATH).and(warp::ws()).map({
@@ -897,7 +910,7 @@ mod tests {
 
         assert!(query_sender
             .queries
-            .insert_sync(REQ_ID, response_tx)
+            .insert_sync(REQ_ID, QueryWaiter::new(response_tx, true))
             .is_ok());
 
         drop(taos);
@@ -917,6 +930,147 @@ mod tests {
         assert!(error.to_string().contains("WebSocket connection is closed"));
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_adapter_failover_delivers_queued_sql_responses() -> anyhow::Result<()> {
+        use taos_query::common::views::{views_to_raw_block, ColumnView};
+        use taos_query::AsyncFetchable;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+        use tokio::time::timeout;
+        use tokio_util::sync::CancellationToken;
+
+        let primary = TcpListener::bind("127.0.0.1:0").await?;
+        let backup = TcpListener::bind("127.0.0.1:0").await?;
+        let primary_addr = primary.local_addr()?;
+        let backup_addr = backup.local_addr()?;
+        let disconnect = CancellationToken::new();
+        let backup_handshake = Arc::new(Notify::new());
+        let release_backup = Arc::new(Notify::new());
+        let (sql_tx, sql_rx) = flume::unbounded();
+
+        let routes = |is_primary| {
+            let disconnect = disconnect.clone();
+            let backup_handshake = backup_handshake.clone();
+            let release_backup = release_backup.clone();
+            let sql_tx = sql_tx.clone();
+            warp::path(WS_PATH).and(warp::ws()).map(move |ws: warp::ws::Ws| {
+                let disconnect = disconnect.clone();
+                let backup_handshake = backup_handshake.clone();
+                let release_backup = release_backup.clone();
+                let sql_tx = sql_tx.clone();
+                ws.on_upgrade(move |mut ws| async move {
+                    let mut fetched = false;
+                    while let Some(Ok(message)) = ws.next().await {
+                        if !message.is_text() {
+                            continue;
+                        }
+                        let request: Value = serde_json::from_str(message.to_str().unwrap()).unwrap();
+                        let args = &request["args"];
+                        let action = request["action"].as_str().unwrap();
+                        let req_id = args["req_id"].as_u64().unwrap_or_default();
+                        let mut response = json!({"code": 0, "message": "", "action": action, "req_id": req_id});
+                        match action {
+                            "version" => response["version"] = json!("3.3.1.0"),
+                            "conn" if is_primary => {
+                                response["list_instances"] = json!([backup_addr.to_string()]);
+                            }
+                            "conn" => {
+                                backup_handshake.notify_one();
+                                release_backup.notified().await;
+                            }
+                            "query" => {
+                                let sql = args["sql"].as_str().unwrap();
+                                sql_tx.send(sql.to_string()).unwrap();
+                                if sql.starts_with("insert") {
+                                    response["affected_rows"] = json!(1);
+                                } else {
+                                    response["id"] = json!(1);
+                                    response["fields_count"] = json!(1);
+                                    response["fields_names"] = json!(["value"]);
+                                    response["fields_types"] = json!([4]);
+                                    response["fields_lengths"] = json!([4]);
+                                }
+                            }
+                            "fetch" => {
+                                response["completed"] = json!(fetched);
+                                fetched = true;
+                            }
+                            "fetch_block" => {
+                                let mut data = vec![0; 8];
+                                data.extend_from_slice(&args["id"].as_u64().unwrap().to_le_bytes());
+                                data.extend_from_slice(&views_to_raw_block(&[ColumnView::from_ints(vec![7])]));
+                                ws.send(Message::binary(data)).await.unwrap();
+                                continue;
+                            }
+                            _ => continue,
+                        }
+                        ws.send(Message::text(response.to_string())).await.unwrap();
+                        if action == "conn" && is_primary {
+                            disconnect.cancelled().await;
+                            let _ = ws.close().await;
+                            break;
+                        }
+                    }
+                })
+            })
+        };
+        let primary_server = tokio::spawn(
+            warp::serve(routes(true))
+                .incoming(primary)
+                .graceful(disconnect.clone().cancelled_owned())
+                .run(),
+        );
+        let backup_server = tokio::spawn(warp::serve(routes(false)).incoming(backup).run());
+
+        let result = timeout(Duration::from_secs(10), async {
+            let taos = TaosBuilder::from_dsn(format!(
+                "ws://{primary_addr}?adapter_ha=true&conn_retries=0"
+            ))?
+            .build()
+            .await?;
+            let client = taos.client();
+            disconnect.cancel();
+            backup_handshake.notified().await;
+            assert_eq!(client.state(), ConnState::Reconnecting);
+
+            let mut cancelled = Box::pin(client.s_query_with_req_id("insert cancelled", 21));
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            assert_eq!(client.sender().sender.len(), 1);
+            drop(cancelled);
+
+            let mut insert = Box::pin(client.s_query_with_req_id("insert retained", 21));
+            let mut select = Box::pin(client.s_query_with_req_id("select retained", 22));
+            assert!(futures::poll!(&mut insert).is_pending());
+            assert!(futures::poll!(&mut select).is_pending());
+            assert_eq!(client.sender().sender.len(), 3);
+            release_backup.notify_one();
+
+            let (insert, select) = tokio::try_join!(insert, select)?;
+            assert_eq!(AsyncFetchable::affected_rows(&insert), 1);
+            let mut select = select;
+            let block = std::future::poll_fn(|cx| select.fetch_raw_block(cx))
+                .await?
+                .unwrap();
+            assert_eq!(
+                block.to_values(),
+                vec![vec![taos_query::common::Value::Int(7)]]
+            );
+            assert!(std::future::poll_fn(|cx| select.fetch_raw_block(cx))
+                .await?
+                .is_none());
+            assert_eq!(
+                sql_rx.try_iter().collect::<Vec<_>>(),
+                ["insert retained", "select retained"]
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+
+        primary_server.abort();
+        backup_server.abort();
+        result?
     }
 
     #[tokio::test]
